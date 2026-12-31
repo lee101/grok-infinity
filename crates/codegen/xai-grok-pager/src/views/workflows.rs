@@ -16,7 +16,18 @@ pub struct WorkflowAgentRowView {
     pub model: Option<String>,
     pub state: String,
     pub tokens_used: u64,
+    pub duration_ms: u64,
 }
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkflowAgentLiveStatus {
+    pub activity: Option<String>,
+    pub context_tokens: Option<u64>,
+    pub context_window_tokens: Option<u64>,
+    pub elapsed_ms: Option<u64>,
+}
+
+pub type WorkflowAgentLiveMap = std::collections::HashMap<String, WorkflowAgentLiveStatus>;
 
 #[derive(Debug, Clone)]
 pub struct WorkflowRunSnapshot {
@@ -63,7 +74,13 @@ impl WorkflowRunSnapshot {
         }
         matches!(
             self.status.as_str(),
-            "user_paused" | "back_off_paused" | "no_progress_paused" | "infra_paused" | "blocked"
+            "user_paused"
+                | "back_off_paused"
+                | "no_progress_paused"
+                | "infra_paused"
+                | "blocked"
+                | "failed"
+                | "cancelled"
         )
     }
 
@@ -77,6 +94,29 @@ impl WorkflowRunSnapshot {
 
     pub fn active_agent_count(&self) -> usize {
         self.agents.iter().filter(|a| a.state == "running").count()
+    }
+
+    pub fn activity_label(&self) -> String {
+        if self.is_active() {
+            let phase = self
+                .current_phase
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty());
+            let agents = match self.active_agent_count() {
+                0 => None,
+                1 => Some("1 agent".to_owned()),
+                n => Some(format!("{n} agents")),
+            };
+            match (phase, agents) {
+                (Some(p), Some(a)) => format!("{p} · {a}"),
+                (Some(p), None) => p.to_owned(),
+                (None, Some(a)) => a,
+                (None, None) => "running".to_owned(),
+            }
+        } else {
+            self.status.replace('_', " ")
+        }
     }
 
     pub fn live_elapsed_ms(&self) -> u64 {
@@ -99,6 +139,21 @@ impl WorkflowRunSnapshot {
         }
     }
 
+    pub fn phase_has_running_agents(&self, phase: &str) -> bool {
+        self.agents
+            .iter()
+            .any(|a| a.state == "running" && a.phase.as_deref() == Some(phase))
+    }
+
+    pub fn effective_active_phase(&self) -> Option<String> {
+        phase_rail(self)
+            .iter()
+            .rev()
+            .find(|(title, _)| self.phase_has_running_agents(title))
+            .map(|(title, _)| title.clone())
+            .or_else(|| self.current_phase.clone())
+    }
+
     fn done_agents(&self) -> usize {
         self.agents.iter().filter(|a| a.state != "running").count()
     }
@@ -114,6 +169,7 @@ pub struct WorkflowsViewState {
     pub selected_phase_name: Option<String>,
     pub phase_viewport: usize,
     pub phase_pinned: bool,
+    pub pin_active_phase: Option<String>,
     pub window: crate::views::modal_window::ModalWindowState,
     pub run_hits: Vec<(Rect, String)>,
     pub phase_hits: Vec<(Rect, String)>,
@@ -239,11 +295,11 @@ impl WorkflowsViewState {
                 self.selected_run = idx;
             } else {
                 self.selected_run = self.selected_run.min(runs.len() - 1);
-                self.selected_run_id = Some(runs[self.selected_run].run_id.clone());
+                self.selected_run_id = runs.get(self.selected_run).map(|run| run.run_id.clone());
             }
         } else {
             self.selected_run = self.selected_run.min(runs.len() - 1);
-            self.selected_run_id = Some(runs[self.selected_run].run_id.clone());
+            self.selected_run_id = runs.get(self.selected_run).map(|run| run.run_id.clone());
         }
 
         if let Some(id) = &self.detail_run_id
@@ -252,7 +308,7 @@ impl WorkflowsViewState {
             self.detail_run_id = None;
         }
         if runs.len() == 1 && self.detail_run_id.is_none() {
-            self.detail_run_id = Some(runs[0].run_id.clone());
+            self.detail_run_id = runs.first().map(|run| run.run_id.clone());
         }
 
         if let Some(run) = self.detail_run(runs) {
@@ -264,6 +320,10 @@ impl WorkflowsViewState {
                 self.selected_run = idx;
             }
             let rail = phase_rail(run);
+            if self.phase_pinned && run.effective_active_phase() != self.pin_active_phase {
+                self.phase_pinned = false;
+                self.pin_active_phase = None;
+            }
             if self.phase_pinned {
                 if let Some(name) = self.selected_phase_name.as_deref()
                     && let Some(idx) = rail.iter().position(|(title, _)| title == name)
@@ -302,7 +362,7 @@ impl WorkflowsViewState {
             return;
         }
         self.selected_run = idx.min(runs.len() - 1);
-        self.selected_run_id = Some(runs[self.selected_run].run_id.clone());
+        self.selected_run_id = runs.get(self.selected_run).map(|run| run.run_id.clone());
     }
 
     pub fn select_phase(&mut self, idx: usize, run: &WorkflowRunSnapshot) {
@@ -312,6 +372,7 @@ impl WorkflowsViewState {
             .get(self.selected_phase)
             .map(|(title, _)| title.clone());
         self.phase_pinned = true;
+        self.pin_active_phase = run.effective_active_phase();
     }
 
     pub fn ensure_run_visible(&mut self, visible_rows: usize, total_rows: usize) {
@@ -424,9 +485,8 @@ pub fn phase_rail(run: &WorkflowRunSnapshot) -> Vec<(String, String)> {
 
 fn default_phase_index(run: &WorkflowRunSnapshot) -> usize {
     let rail = phase_rail(run);
-    run.current_phase
-        .as_deref()
-        .and_then(|current| rail.iter().position(|(title, _)| title == current))
+    run.effective_active_phase()
+        .and_then(|current| rail.iter().position(|(title, _)| title == &current))
         .or_else(|| rail.iter().position(|(_, state)| state == "active"))
         .unwrap_or_else(|| {
             if rail.iter().all(|(_, state)| state == "done") {
@@ -468,17 +528,6 @@ fn agent_glyph_and_style(state: &str, theme: &Theme) -> (&'static str, Style) {
     }
 }
 
-fn fmt_tokens(tokens: u64) -> String {
-    if tokens > 0 {
-        format!(
-            "{} tok",
-            format_tokens_compact(i64::try_from(tokens).unwrap_or(i64::MAX))
-        )
-    } else {
-        String::new()
-    }
-}
-
 fn plural(n: usize, noun: &str) -> String {
     if n == 1 {
         format!("{n} {noun}")
@@ -497,6 +546,7 @@ pub fn render_workflows(
     runs: &[&WorkflowRunSnapshot],
     state: &mut WorkflowsViewState,
     tick: usize,
+    live: &WorkflowAgentLiveMap,
 ) -> Option<Rect> {
     use crate::views::modal_window::{ModalWindowConfig, render_modal_window};
 
@@ -513,7 +563,8 @@ pub fn render_workflows(
     let selected_run = detail_run.or_else(|| runs.get(state.selected_run).copied());
     let (shortcuts, sizing) = modal_config(in_detail, has_run_list, selected_run);
     let config = ModalWindowConfig {
-        title: "Workflows",
+        // "Workflow Runs", not "Workflows": that name belongs to the extensions-modal catalog tab
+        title: "Workflow Runs",
         tabs: None,
         shortcuts: &shortcuts,
         sizing,
@@ -523,7 +574,7 @@ pub fn render_workflows(
     let inner = content.content;
 
     match state.detail_run(runs) {
-        Some(run) => render_detail(buf, inner, run, state, tick, &theme),
+        Some(run) => render_detail(buf, inner, run, state, tick, &theme, live),
         None => render_list(buf, inner, runs, state, &theme),
     }
     state.window.popup_area
@@ -582,27 +633,9 @@ fn render_list(
                 if run.phases.len() == 1 { "" } else { "s" }
             )
         };
-        let agents = run
-            .agent_budget
-            .map(|total| {
-                format!(
-                    " · agents {}/{} ({} left)",
-                    run.agents_used,
-                    total,
-                    run.agents_remaining.unwrap_or(0)
-                )
-            })
-            .unwrap_or_default();
-        let meta = format!(
-            "{phase_part} · {}/{} agent{}{} · {}",
-            run.done_agents(),
-            run.agents.len(),
-            if run.agents.len() == 1 { "" } else { "s" },
-            agents,
-            format_elapsed(run.live_elapsed_ms()),
-        );
+        let meta = format!("{phase_part} · {}", format_elapsed(run.live_elapsed_ms()));
         let label = format!(
-            "{} — {}",
+            "{} · {}",
             strip_control(&run.name),
             strip_control(&run.objective)
         );
@@ -650,35 +683,24 @@ fn render_detail(
     state: &mut WorkflowsViewState,
     tick: usize,
     theme: &Theme,
+    live: &WorkflowAgentLiveMap,
 ) {
     let name = strip_control(&run.name);
     let (glyph, glyph_style) = status_glyph_and_style(&run.status, theme);
     let spinner = if run.is_active() {
         let frames = crate::glyphs::dot_spinner_frames();
-        format!("{} ", frames[(tick / 4) % frames.len()])
+        format!(
+            "{} ",
+            frames.get((tick / 4) % frames.len()).copied().unwrap_or("")
+        )
     } else {
         format!("{glyph} ")
     };
-    let agent_budget = run.agent_budget.map(|total| {
-        let remaining = run.agents_remaining.unwrap_or(0);
-        format!(
-            " · agents {}/{} ({} left{})",
-            run.agents_used,
-            total,
-            remaining,
-            if run.agent_usage_incomplete {
-                ", incomplete"
-            } else {
-                ""
-            }
-        )
-    });
     let meta = format!(
-        "{}/{} agent{}{} · {}",
+        "{}/{} agent{} · {}",
         run.done_agents(),
         run.agents.len(),
         if run.agents.len() == 1 { "" } else { "s" },
-        agent_budget.unwrap_or_default(),
         format_elapsed(run.live_elapsed_ms()),
     );
     let meta_w = unicode_width::UnicodeWidthStr::width(meta.as_str()) as u16;
@@ -723,34 +745,31 @@ fn render_detail(
         inner.right(),
     );
 
-    let mut body_y = inner.y + 2;
+    // Blank row between the objective and the phase/roster body
+    let mut body_y = inner.y + 3;
     let status_line = if run.status == "budget_limited" {
         let body = if run.agents_used >= 1_024 {
-            "budget limited — maximum agent budget reached; start a new run".to_string()
+            "budget limited: maximum agent budget reached; start a new run".to_string()
         } else if let Some(pause) = run.pause_message.as_deref().filter(|s| !s.is_empty()) {
             format!(
-                "budget limited — bare resume disabled; raise agent budget via agent/tool — {}",
+                "budget limited: bare resume disabled; raise agent budget via agent/tool. {}",
                 strip_control(pause)
             )
         } else {
             format!(
-                "budget limited — bare resume disabled; raise agent budget above {} via agent/tool",
+                "budget limited: bare resume disabled; raise agent budget above {} via agent/tool",
                 run.agents_used
             )
         };
         Some((body, Style::default().fg(theme.warning)))
     } else if let Some(pause) = run.pause_message.as_deref() {
         Some((
-            format!(
-                "{} — {}",
-                run.status.replace('_', " "),
-                strip_control(pause)
-            ),
+            format!("{}: {}", run.status.replace('_', " "), strip_control(pause)),
             Style::default().fg(theme.warning),
         ))
     } else if run.status == "failed" {
         Some((
-            "failed — see scrollback for details".to_string(),
+            "failed: see scrollback for details; r resumes from the journal".to_string(),
             Style::default().fg(theme.accent_error),
         ))
     } else {
@@ -849,8 +868,18 @@ fn render_detail(
                 .filter(|agent| agent.state != "running")
                 .count()
         };
+        let running_in = if all_agents_phase {
+            run.active_agent_count() > 0
+        } else {
+            run.phase_has_running_agents(title)
+        };
+        let effective_state = if running_in {
+            "active"
+        } else {
+            phase_state.as_str()
+        };
         let marker = if selected { "❯" } else { " " };
-        let num_style = match phase_state.as_str() {
+        let num_style = match effective_state {
             "done" => Style::default().fg(theme.accent_success),
             "active" => Style::default().fg(theme.accent_plan),
             _ => Style::default().fg(theme.gray_dim),
@@ -859,15 +888,22 @@ fn render_detail(
             Style::default()
                 .fg(theme.text_primary)
                 .add_modifier(Modifier::BOLD)
-        } else if phase_state == "pending" {
+        } else if effective_state == "pending" {
             Style::default().fg(theme.gray_dim)
         } else {
             Style::default().fg(theme.gray_bright)
         };
-        let count = if agents_in > 0 {
+        let count = if running_in {
+            format!("● {done_in}/{agents_in}")
+        } else if agents_in > 0 {
             format!("{done_in}/{agents_in}")
         } else {
             String::new()
+        };
+        let count_style = if running_in {
+            Style::default().fg(theme.accent_plan)
+        } else {
+            Style::default().fg(theme.gray_dim)
         };
         let count_w = unicode_width::UnicodeWidthStr::width(count.as_str()) as u16;
         let count_x = rail_inner.right().saturating_sub(count_w);
@@ -889,14 +925,7 @@ fn render_detail(
             title_style,
             count_x,
         );
-        span_at(
-            buf,
-            count_x,
-            y,
-            &count,
-            Style::default().fg(theme.gray_dim),
-            rail_inner.right(),
-        );
+        span_at(buf, count_x, y, &count, count_style, rail_inner.right());
         state.phase_hits.push((
             Rect::new(rail_inner.x, y, rail_inner.width, 1),
             title.clone(),
@@ -970,10 +999,46 @@ fn render_detail(
         if y >= roster_inner.bottom() {
             break;
         }
-        let (glyph, glyph_style) = agent_glyph_and_style(&agent.state, theme);
-        let tokens = fmt_tokens(agent.tokens_used);
-        let tokens_w = unicode_width::UnicodeWidthStr::width(tokens.as_str()) as u16;
-        let tokens_x = roster_inner.right().saturating_sub(tokens_w + 1);
+        let running = agent.state == "running";
+        let (glyph, glyph_style) = if running {
+            let frames = crate::glyphs::dot_spinner_frames();
+            (
+                frames.get((tick / 4) % frames.len()).copied().unwrap_or(""),
+                Style::default().fg(theme.accent_plan),
+            )
+        } else {
+            agent_glyph_and_style(&agent.state, theme)
+        };
+        let live_status = live.get(&agent.agent_id);
+        let elapsed_ms = if running {
+            live_status.and_then(|l| l.elapsed_ms).unwrap_or(0)
+        } else {
+            agent.duration_ms
+        };
+        let mut meta_parts: Vec<String> = Vec::new();
+        if let Some((context_tokens, context_window_tokens)) = live_status.and_then(|status| {
+            status
+                .context_tokens
+                .zip(status.context_window_tokens.filter(|&window| window > 0))
+        }) {
+            meta_parts.push(format!(
+                "{} / {} context",
+                format_tokens_compact(i64::try_from(context_tokens).unwrap_or(i64::MAX)),
+                format_tokens_compact(i64::try_from(context_window_tokens).unwrap_or(i64::MAX)),
+            ));
+        }
+        if elapsed_ms > 0 {
+            meta_parts.push(format_elapsed(elapsed_ms));
+        }
+        let meta = truncate_to_width(
+            &meta_parts.join(" · "),
+            roster_inner.width.saturating_sub(6) as usize,
+        );
+        let meta_w = unicode_width::UnicodeWidthStr::width(meta.as_str()) as u16;
+        let meta_x = roster_inner
+            .right()
+            .saturating_sub(meta_w + 1)
+            .max(roster_inner.x + 4);
 
         span_at(
             buf,
@@ -993,25 +1058,41 @@ fn render_detail(
             y,
             &label,
             Style::default().fg(theme.text_primary),
-            tokens_x,
+            meta_x,
         );
         let label_w = unicode_width::UnicodeWidthStr::width(label.as_str()) as u16;
-        let model_x = roster_inner.x + 2 + label_w + 2;
+        let mut trail_x = roster_inner.x + 2 + label_w + 2;
         if let Some(model) = agent.model.as_deref() {
+            let model_txt = truncate_to_width(model, meta_x.saturating_sub(trail_x + 1) as usize);
             span_at(
                 buf,
-                model_x,
+                trail_x,
                 y,
-                &truncate_to_width(model, tokens_x.saturating_sub(model_x + 1) as usize),
+                &model_txt,
                 Style::default().fg(theme.gray),
-                tokens_x,
+                meta_x,
+            );
+            trail_x += unicode_width::UnicodeWidthStr::width(model_txt.as_str()) as u16 + 2;
+        }
+        if let Some(activity) = live_status.and_then(|l| l.activity.as_deref()) {
+            let activity_txt = truncate_to_width(
+                &format!("· {}", strip_control(activity)),
+                meta_x.saturating_sub(trail_x + 1) as usize,
+            );
+            span_at(
+                buf,
+                trail_x,
+                y,
+                &activity_txt,
+                Style::default().fg(theme.gray_dim),
+                meta_x,
             );
         }
         span_at(
             buf,
-            tokens_x,
+            meta_x,
             y,
-            &tokens,
+            &meta,
             Style::default().fg(theme.gray_dim),
             roster_inner.right(),
         );
@@ -1048,6 +1129,7 @@ mod tests {
                     model: None,
                     state: "done".into(),
                     tokens_used: 12_300,
+                    duration_ms: 0,
                 },
                 WorkflowAgentRowView {
                     agent_id: "a2".into(),
@@ -1056,6 +1138,7 @@ mod tests {
                     model: Some("grok-4.5".into()),
                     state: "running".into(),
                     tokens_used: 0,
+                    duration_ms: 0,
                 },
             ],
             agent_budget: Some(128),
@@ -1075,7 +1158,9 @@ mod tests {
         let mut out = String::new();
         for y in 0..area.height {
             for x in 0..area.width {
-                out.push_str(buf[(x, y)].symbol());
+                if let Some(cell) = buf.cell((x, y)) {
+                    out.push_str(cell.symbol());
+                }
             }
             out.push('\n');
         }
@@ -1086,8 +1171,23 @@ mod tests {
         let area = Rect::new(0, 0, 100, 30);
         let mut buf = Buffer::empty(area);
         let mut state = state.clone();
-        render_workflows(&mut buf, area, runs, &mut state, 0);
+        render_workflows(
+            &mut buf,
+            area,
+            runs,
+            &mut state,
+            0,
+            &WorkflowAgentLiveMap::default(),
+        );
         buf_text(&buf, area)
+    }
+
+    #[test]
+    fn activity_label_uses_phase_while_active_and_status_otherwise() {
+        let running = make_run("wf-1", "learn-traces-2", "active");
+        assert_eq!(running.activity_label(), "Research · 1 agent");
+        let paused = make_run("wf-1", "learn-traces-2", "user_paused");
+        assert_eq!(paused.activity_label(), "user paused");
     }
 
     #[test]
@@ -1146,7 +1246,14 @@ mod tests {
         state.normalize(&runs);
         let area = Rect::new(0, 0, 140, 30);
         let mut buf = Buffer::empty(area);
-        render_workflows(&mut buf, area, &runs, &mut state, 0);
+        render_workflows(
+            &mut buf,
+            area,
+            &runs,
+            &mut state,
+            0,
+            &WorkflowAgentLiveMap::default(),
+        );
         let text = buf_text(&buf, area);
         assert!(text.contains("raise agent budget above 2"), "{text}");
         assert!(text.contains("bare resume disabled"), "{text}");
@@ -1162,10 +1269,34 @@ mod tests {
         state.normalize(&runs);
         let narrow = Rect::new(0, 0, 84, 30);
         let mut buf = Buffer::empty(narrow);
-        render_workflows(&mut buf, narrow, &runs, &mut state, 0);
+        render_workflows(
+            &mut buf,
+            narrow,
+            &runs,
+            &mut state,
+            0,
+            &WorkflowAgentLiveMap::default(),
+        );
         let text = buf_text(&buf, narrow);
         assert!(text.contains("bare resume disabled"), "{text}");
         assert!(text.contains("raise agent budget"), "{text}");
+    }
+
+    #[test]
+    fn failed_run_offers_resume_but_not_stop() {
+        let run = make_run("wf_1", "deep-research", "failed");
+        assert!(
+            run.can_resume(),
+            "failed runs resume via journal replay of completed agents"
+        );
+        assert!(!run.can_stop(), "failed is terminal");
+
+        let labels = footer_shortcuts(true, false, Some(&run))
+            .into_iter()
+            .map(|shortcut| shortcut.label)
+            .collect::<Vec<_>>();
+        assert!(labels.contains(&"r resume"));
+        assert!(!labels.contains(&"x stop"));
     }
 
     #[test]
@@ -1176,7 +1307,14 @@ mod tests {
         let mut buf = Buffer::empty(area);
         let mut state = WorkflowsViewState::default();
         state.normalize(&runs);
-        render_workflows(&mut buf, area, &runs, &mut state, 0);
+        render_workflows(
+            &mut buf,
+            area,
+            &runs,
+            &mut state,
+            0,
+            &WorkflowAgentLiveMap::default(),
+        );
     }
 
     #[test]
@@ -1190,11 +1328,23 @@ mod tests {
 
         let area = Rect::new(0, 0, 180, 30);
         let mut buf = Buffer::empty(area);
-        render_workflows(&mut buf, area, &runs, &mut state, 0);
+        render_workflows(
+            &mut buf,
+            area,
+            &runs,
+            &mut state,
+            0,
+            &WorkflowAgentLiveMap::default(),
+        );
         let text = buf_text(&buf, area);
         assert!(text.contains("deep-research"), "{text}");
         assert!(text.contains("count-v2"), "{text}");
-        assert!(text.contains("agents 2/128 (126 left)"), "{text}");
+        assert!(text.contains("1/3 phases"), "{text}");
+        assert!(
+            !text.contains("agent"),
+            "list rows omit agent counts: {text}"
+        );
+        assert!(!text.contains("128"), "budget cap is not shown: {text}");
         assert!(!text.contains(" · out "), "{text}");
         assert!(text.contains("enter open"), "{text}");
     }
@@ -1257,6 +1407,7 @@ mod tests {
             model: None,
             state: "running".to_owned(),
             tokens_used: 0,
+            duration_ms: 0,
         }];
         let runs = vec![&run];
         let mut state = WorkflowsViewState::default();
@@ -1301,7 +1452,14 @@ mod tests {
         let mut state = WorkflowsViewState::default();
         state.normalize(&runs);
         let mut buf = Buffer::empty(area);
-        render_workflows(&mut buf, area, &runs, &mut state, 0);
+        render_workflows(
+            &mut buf,
+            area,
+            &runs,
+            &mut state,
+            0,
+            &WorkflowAgentLiveMap::default(),
+        );
         assert_eq!(
             state
                 .run_hits
@@ -1318,7 +1476,14 @@ mod tests {
         state.normalize(&runs);
         assert_eq!(state.selected_phase, 1);
         let mut buf = Buffer::empty(area);
-        render_workflows(&mut buf, area, &runs, &mut state, 0);
+        render_workflows(
+            &mut buf,
+            area,
+            &runs,
+            &mut state,
+            0,
+            &WorkflowAgentLiveMap::default(),
+        );
         assert!(state.run_hits.is_empty());
         assert!(state.list_area.is_none());
         assert_eq!(
@@ -1337,11 +1502,20 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["a2"],
         );
-        let (rect, _) = &state.agent_hits[0];
+        let Some((rect, _)) = state.agent_hits.first() else {
+            panic!("expected an agent hit: {:?}", state.agent_hits);
+        };
         assert!(rect.width > 0 && rect.height == 1);
         let tiny = Rect::new(0, 0, 4, 2);
         let mut buf = Buffer::empty(tiny);
-        render_workflows(&mut buf, tiny, &runs, &mut state, 0);
+        render_workflows(
+            &mut buf,
+            tiny,
+            &runs,
+            &mut state,
+            0,
+            &WorkflowAgentLiveMap::default(),
+        );
         assert!(state.agent_hits.is_empty());
         assert!(state.phase_hits.is_empty());
         assert!(state.rail_area.is_none() && state.roster_area.is_none());
@@ -1419,6 +1593,7 @@ mod tests {
                 model: None,
                 state: "done".into(),
                 tokens_used: 0,
+                duration_ms: 0,
             })
             .collect();
         let runs = vec![&run];
@@ -1427,19 +1602,42 @@ mod tests {
         state.normalize(&runs);
 
         let mut buf = Buffer::empty(area);
-        render_workflows(&mut buf, area, &runs, &mut state, 0);
+        render_workflows(
+            &mut buf,
+            area,
+            &runs,
+            &mut state,
+            0,
+            &WorkflowAgentLiveMap::default(),
+        );
         let visible = state.agent_hits.len();
         assert!(visible > 0 && visible < 30, "fixture must overflow");
         let newest_first_visible = format!("a{:02}", 30 - visible);
-        assert_eq!(state.agent_hits[0].1, newest_first_visible);
+        assert_eq!(
+            state.agent_hits.first().map(|h| h.1.as_str()),
+            Some(newest_first_visible.as_str())
+        );
 
         state.roster_scroll = 5;
         let mut buf = Buffer::empty(area);
-        render_workflows(&mut buf, area, &runs, &mut state, 0);
-        assert_eq!(state.agent_hits[0].1, format!("a{:02}", 30 - visible - 5));
+        render_workflows(
+            &mut buf,
+            area,
+            &runs,
+            &mut state,
+            0,
+            &WorkflowAgentLiveMap::default(),
+        );
+        let expected = format!("a{:02}", 30 - visible - 5);
+        assert_eq!(
+            state.agent_hits.first().map(|h| h.1.as_str()),
+            Some(expected.as_str())
+        );
         let text = buf_text(&buf, area);
         assert!(text.contains("↑5"), "{text}");
-        let anchored_top = state.agent_hits[0].1.clone();
+        let Some(anchored_top) = state.agent_hits.first().map(|h| h.1.clone()) else {
+            panic!("expected an agent hit: {:?}", state.agent_hits);
+        };
 
         run.agents.push(WorkflowAgentRowView {
             agent_id: "a30".to_owned(),
@@ -1448,19 +1646,37 @@ mod tests {
             model: None,
             state: "running".to_owned(),
             tokens_used: 0,
+            duration_ms: 0,
         });
         let runs = vec![&run];
         let mut buf = Buffer::empty(area);
-        render_workflows(&mut buf, area, &runs, &mut state, 0);
-        assert_eq!(state.agent_hits[0].1, anchored_top);
+        render_workflows(
+            &mut buf,
+            area,
+            &runs,
+            &mut state,
+            0,
+            &WorkflowAgentLiveMap::default(),
+        );
+        assert_eq!(
+            state.agent_hits.first().map(|h| h.1.as_str()),
+            Some(anchored_top.as_str())
+        );
         assert_eq!(state.roster_scroll, 6);
 
         state.roster_scroll = 10_000;
         state.roster_top_agent_id = None;
         let mut buf = Buffer::empty(area);
-        render_workflows(&mut buf, area, &runs, &mut state, 0);
+        render_workflows(
+            &mut buf,
+            area,
+            &runs,
+            &mut state,
+            0,
+            &WorkflowAgentLiveMap::default(),
+        );
         assert_eq!(state.roster_scroll, 31 - visible);
-        assert_eq!(state.agent_hits[0].1, "a00");
+        assert_eq!(state.agent_hits.first().map(|h| h.1.as_str()), Some("a00"));
 
         state.normalize(&runs);
         assert_eq!(
@@ -1474,14 +1690,153 @@ mod tests {
     }
 
     #[test]
-    fn detail_renders_agent_budget_breakdown() {
+    fn detail_header_omits_agent_budget() {
         let run = make_run("wf_1", "deep-research", "active");
         let runs = vec![&run];
         let mut state = WorkflowsViewState::default();
         state.normalize(&runs);
         let text = render_to_text(&runs, &state);
-        assert!(text.contains("agents 2/128"), "{text}");
-        assert!(text.contains("126 left"), "{text}");
+        assert!(text.contains("1/2 agents"), "{text}");
+        assert!(!text.contains("128"), "budget cap is not shown: {text}");
+        assert!(!text.contains("left"), "{text}");
+    }
+
+    fn run_with_lagging_current_phase() -> WorkflowRunSnapshot {
+        let mut run = make_run("wf_lag", "morefixes-quality-audit", "active");
+        run.phases = vec![
+            ("Export".to_owned(), "done".to_owned()),
+            ("Audit".to_owned(), "active".to_owned()),
+            ("Synthesize".to_owned(), "pending".to_owned()),
+        ];
+        run.current_phase = Some("Audit".to_owned());
+        run.agents = vec![
+            WorkflowAgentRowView {
+                agent_id: "a1".into(),
+                label: "audit-batch-0".into(),
+                phase: Some("Audit".into()),
+                model: None,
+                state: "done".into(),
+                tokens_used: 1_000,
+                duration_ms: 0,
+            },
+            WorkflowAgentRowView {
+                agent_id: "a2".into(),
+                label: "synthesizer".into(),
+                phase: Some("Synthesize".into()),
+                model: None,
+                state: "running".into(),
+                tokens_used: 0,
+                duration_ms: 0,
+            },
+        ];
+        run
+    }
+
+    #[test]
+    fn default_selection_follows_phase_with_running_agents() {
+        let run = run_with_lagging_current_phase();
+        assert_eq!(run.effective_active_phase().as_deref(), Some("Synthesize"));
+        let runs = vec![&run];
+        let mut state = WorkflowsViewState::default();
+        state.normalize(&runs);
+        assert_eq!(state.selected_phase_name.as_deref(), Some("Synthesize"));
+    }
+
+    #[test]
+    fn pinned_phase_unpins_when_run_progresses() {
+        let mut run = make_run("wf_1", "deep-research", "active");
+        let Some(agent) = run.agents.get_mut(1) else {
+            panic!("expected agent 1: {:?}", run.agents);
+        };
+        agent.state = "running".to_owned();
+        let runs = vec![&run];
+        let mut state = WorkflowsViewState::default();
+        state.normalize(&runs);
+        state.select_phase(0, &run);
+        state.normalize(&runs);
+        assert!(state.phase_pinned);
+        assert_eq!(state.selected_phase_name.as_deref(), Some("Plan"));
+
+        let Some(agent) = run.agents.get_mut(1) else {
+            panic!("expected agent 1: {:?}", run.agents);
+        };
+        agent.state = "done".to_owned();
+        run.agents.push(WorkflowAgentRowView {
+            agent_id: "a3".into(),
+            label: "synthesizer".into(),
+            phase: Some("Synthesize".into()),
+            model: None,
+            state: "running".into(),
+            tokens_used: 0,
+            duration_ms: 0,
+        });
+        let runs = vec![&run];
+        state.normalize(&runs);
+        assert!(!state.phase_pinned);
+        assert_eq!(state.selected_phase_name.as_deref(), Some("Synthesize"));
+    }
+
+    #[test]
+    fn rail_marks_running_phase_and_roster_streams_live_status() {
+        let run = run_with_lagging_current_phase();
+        let runs = vec![&run];
+        let mut state = WorkflowsViewState::default();
+        state.normalize(&runs);
+
+        let area = Rect::new(0, 0, 100, 30);
+        let mut buf = Buffer::empty(area);
+        let mut live = WorkflowAgentLiveMap::default();
+        live.insert(
+            "a2".to_owned(),
+            WorkflowAgentLiveStatus {
+                activity: Some("Running: rg -n needle /data".to_owned()),
+                context_tokens: Some(129_000),
+                context_window_tokens: Some(500_000),
+                elapsed_ms: Some(75_000),
+            },
+        );
+        render_workflows(&mut buf, area, &runs, &mut state, 0, &live);
+        let text = buf_text(&buf, area);
+        assert!(
+            text.contains("● 0/1"),
+            "running phase gets a ● marker: {text}"
+        );
+        assert!(text.contains("· Running: r"), "{text}");
+        assert!(
+            text.contains("129k / 500k context · 1m15s"),
+            "workflow rows show current context instead of cumulative usage: {text}"
+        );
+    }
+
+    #[test]
+    fn completed_agent_keeps_final_context_and_omits_cumulative_tokens() {
+        let mut run = make_run("wf_1", "deep-research", "complete");
+        run.current_phase = Some("Plan".to_owned());
+        run.agents.truncate(1);
+        let Some(agent) = run.agents.first_mut() else {
+            panic!("expected an agent: {:?}", run.agents);
+        };
+        agent.tokens_used = 375_136;
+        agent.duration_ms = 75_000;
+        let runs = vec![&run];
+        let mut state = WorkflowsViewState::default();
+        state.normalize(&runs);
+        let area = Rect::new(0, 0, 100, 30);
+        let mut buf = Buffer::empty(area);
+        let mut live = WorkflowAgentLiveMap::default();
+        live.insert(
+            "a1".to_owned(),
+            WorkflowAgentLiveStatus {
+                context_tokens: Some(72_281),
+                context_window_tokens: Some(500_000),
+                elapsed_ms: Some(75_000),
+                ..Default::default()
+            },
+        );
+        render_workflows(&mut buf, area, &runs, &mut state, 0, &live);
+        let text = buf_text(&buf, area);
+        assert!(text.contains("72.3k / 500k context · 1m15s"), "{text}");
+        assert!(!text.contains("375k"), "must omit cumulative usage: {text}");
     }
 
     #[test]
@@ -1527,6 +1882,7 @@ mod tests {
             selected_phase: 9,
             selected_phase_name: Some("missing".to_owned()),
             phase_pinned: true,
+            pin_active_phase: Some("Research".to_owned()),
             ..Default::default()
         };
         state.normalize(&runs);

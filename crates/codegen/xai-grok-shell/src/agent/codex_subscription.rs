@@ -132,7 +132,7 @@ fn nonempty_env(name: &str) -> Option<String> {
 fn auth_json_path() -> Option<PathBuf> {
     let codex_home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))?;
+        .or_else(|| xai_dirs::home_dir().map(|home| home.join(".codex")))?;
     Some(codex_home.join("auth.json"))
 }
 

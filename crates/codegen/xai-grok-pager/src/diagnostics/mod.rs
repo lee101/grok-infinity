@@ -1,12 +1,11 @@
 //! Route-aware terminal diagnostics engine.
 //!
-//! Warnings are data-only; the engine returns `Vec<TerminalWarning>` for
-//! downstream banner rendering.
+//! Warnings are data-only; the engine returns `Vec<TerminalWarning>` for downstream banner rendering.
 
 use std::path::Path;
 
-use crate::notifications::NotificationCondition;
 use crate::notifications::protocol::NotificationProtocol;
+use crate::notifications::{NotificationCondition, NotificationMethod};
 use crate::terminal::{ByobuBackend, MultiplexerKind, TerminalContext, TerminalName};
 use crate::theme::color_support::ColorLevel;
 
@@ -17,25 +16,35 @@ pub mod probes;
 mod view;
 
 pub use doctor_format::format_doctor;
-pub(crate) use fix::human_fix_command;
+#[cfg(test)]
+pub(crate) use fix::test_fix_plan;
 pub use fix::{
-    AutomaticRemediation, FixError, FixOutcome, FixPlan, FixRequest, FixStatus, PlannedChange,
-    SSH_WRAP_FIX_COMMAND, SSH_WRAP_ID, SSH_WRAP_ONE_OFF, ShellKind, apply_fix, configured_report,
-    managed_alias_configured, plan_fix, resolve_fix_id, ssh_wrap_automatic_remediation,
+    AutomaticRemediation, DCS_PASSTHROUGH_ID, FixActivation, FixError, FixOutcome, FixPlan,
+    FixRequest, FixStatus, PlannedChange, SSH_WRAP_FIX_COMMAND, SSH_WRAP_ID, SSH_WRAP_ONE_OFF,
+    ShellKind, TMUX_CLIPBOARD_ID, TMUX_EXTENDED_KEYS_ID, TMUX_TRUECOLOR_ID, apply_fix,
+    configured_report, managed_alias_configured, plan_fix, resolve_fix_id,
+    ssh_wrap_automatic_remediation, verify_persistent_fix,
+};
+pub(crate) use fix::{
+    automatic_fix_choices, automatic_remediation_for, format_applicable_automatic_fixes,
+    format_fix_preview, format_fix_success, human_fix_command, select_fix_plan,
 };
 pub(crate) use model::probe_requires_live_tui;
+pub(crate) use model::{
+    CLIPBOARD_DELIVERY_UNAVAILABLE_ID, CLIPBOARD_DELIVERY_UNVERIFIED_ID,
+    FOCUS_TRACKING_UNAVAILABLE_ID, ITERM2_CLIPBOARD_PERMISSION_ID, NEWLINE_FALLBACK_ID,
+    NOTIFICATION_PROTOCOL_FALLBACK_ID, SANDBOX_PROFILE_CONFLICT_ID, VOICE_NO_INPUT_DEVICE_ID,
+    VSCODE_SSH_NON_ASCII_ID,
+};
 pub use model::{
     ClipboardFacts, ColorFacts, DataControlFact, DiagnosticFacts, DiagnosticFinding, DiagnosticId,
     DiagnosticReport, FindingDisposition, KeyboardFact, ManualRemediation, NewlineFact, ProbeNote,
-    ProbeStatus, RuntimeFact, VoiceFacts,
+    ProbeStatus, RuntimeFact, TmuxColorPassthrough, TmuxFacts, TmuxOptionFact, TmuxSupportFact,
+    VoiceFacts,
 };
 pub use view::{DiagnosticSnapshot, view};
 
-/// Passive input-device probe for doctor / `/terminal-setup`.
-///
-/// Does not open a capture stream (no macOS mic-permission prompt). When
-/// `emit_missing_issue` is true and no device exists, appends an issue finding
-/// (TUI with voice on). Doctor passes false so headless hosts only show a fact.
+/// Passive input-device probe for `grok doctor` / `/doctor`. The TUI passes true only while voice mode is enabled.
 pub fn apply_voice_probe(report: &mut DiagnosticReport, emit_missing_issue: bool) {
     if !xai_grok_voice::AUDIO_SUPPORTED {
         return;
@@ -56,20 +65,26 @@ pub fn apply_voice_probe(report: &mut DiagnosticReport, emit_missing_issue: bool
                 error: error.clone(),
             });
             if emit_missing_issue {
-                report.findings.push(DiagnosticFinding {
-                    id: DiagnosticId::new("voice", "no-input-device"),
-                    disposition: FindingDisposition::Issue,
-                    message: format!("Voice dictation can't capture audio — {error}"),
-                    remediation: None,
-                    automatic_remediation: None,
-                    note: Some(
-                        "Connect or select an input device in your system sound settings, then \
-                         re-run /terminal-setup or grok doctor."
-                            .to_owned(),
-                    ),
-                });
+                report.findings.push(voice_missing_finding(error));
             }
         }
+    }
+}
+
+fn voice_missing_finding(error: String) -> DiagnosticFinding {
+    DiagnosticFinding {
+        id: VOICE_NO_INPUT_DEVICE_ID,
+        disposition: FindingDisposition::Issue,
+        message: format!("Voice dictation is unavailable: {error}"),
+        remediation: None,
+        automatic_remediation: None,
+        note: Some(
+            "Connect or select a microphone in your system sound settings. On Linux, install a \
+             supported audio recorder if none was found on PATH. Then run `/doctor` or `grok \
+             doctor` again. Doctor can't detect denied macOS microphone access when the system \
+             returns silence; follow the message shown when dictation fails."
+                .to_owned(),
+        ),
     }
 }
 
@@ -82,43 +97,36 @@ pub enum WarningCategory {
     DcsPassthrough,
     /// tmux control-mode degrades the fullscreen experience.
     ControlMode,
-    /// The session is running inside Byobu backed by GNU screen — best-effort
-    /// support only.
+    /// The session is running inside Byobu backed by GNU screen; support is best-effort only.
     ByobuScreen,
-    /// The terminal emulator (Apple Terminal.app) does not support OSC 52
-    /// clipboard escape sequences.
+    /// The terminal emulator (Apple Terminal.app) does not support OSC 52 clipboard escape sequences.
     UnsupportedTerminal,
-    /// tmux 3.3+ has `extended-keys` set to `off`, so kitty CSI-u responses
-    /// would be stripped before they reach the pager.
+    /// tmux 3.3+ has `extended-keys` set to `off`, so kitty CSI-u responses would be stripped before they reach the pager.
     TmuxExtendedKeysOff,
-    /// The terminal is unrecognised and the notification protocol fell back to
-    /// BEL (audible bell only).
+    /// The terminal is unrecognised and the notification protocol fell back to BEL (audible bell only).
     NotificationProtocolFallback,
-    /// The terminal does not reliably support CSI focus-tracking events, so
-    /// `condition = "unfocused"` will never fire.
+    /// The terminal does not reliably support CSI focus-tracking events, so `condition = "unfocused"` will never fire.
     FocusTrackingUnavailable,
-    /// WezTerm with the Kitty keyboard protocol inactive (its
-    /// `enable_kitty_keyboard` option defaults to `false`), so Shift+Enter
-    /// is byte-identical to Enter and can't insert newlines — and WezTerm's
-    /// default Alt+Enter binding (ToggleFullScreen) eats the fallback chord.
+    /// WezTerm with the Kitty keyboard protocol inactive (its `enable_kitty_keyboard` option defaults to `false`).
+    /// Shift+Enter is then byte-identical to Enter and can't insert newlines.
+    /// WezTerm's default Alt+Enter binding (ToggleFullScreen) eats the fallback chord.
     WezTermKittyKeyboardOff,
-    /// Wayland session whose compositor lacks the data-control clipboard
-    /// protocol (GNOME ≤ 47), so every native copy rides a focus-dependent
-    /// path (arboard via the XWayland selection bridge, `wl-copy`'s
-    /// no-data-control fallback) and fails if the terminal loses focus
-    /// mid-copy.
+    /// Wayland session whose compositor lacks the data-control clipboard protocol (GNOME 47 and earlier).
+    /// Every native copy then goes through a focus-dependent path (arboard via the XWayland selection bridge, or `wl-copy` without data-control).
+    /// A copy fails if the terminal loses focus mid-copy.
     WaylandNoDataControl,
-    /// Below truecolor: truecolor themes hidden. Explicit `/doctor` only.
+    /// Color support is below truecolor, so truecolor themes are hidden. Reported by explicit `/doctor` only.
     LimitedColorSupport,
+    /// tmux is attached to a client it believes cannot render 24-bit color, so it rewrites every truecolor cell to the client terminfo's palette.
+    TmuxColorReduced,
     SandboxProfileConflict,
-    /// The session runs over SSH without `grok wrap` on the local end, so
-    /// clipboard forwarding and terminal-mode restore on dropped connections
-    /// are not guaranteed. Informational recommendation, not a breakage.
+    /// The session runs over SSH without `grok wrap` on the local end.
+    /// Clipboard forwarding and terminal-mode restore on dropped connections are then not guaranteed.
+    /// An informational recommendation, not a breakage.
     SshWithoutWrap,
 }
 
-/// A structured startup warning carrying category, human-readable description,
-/// and optional fix guidance.
+/// A structured startup warning carrying category, human-readable description, and optional fix guidance.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TerminalWarning {
     /// The warning category for downstream grouping and filtering.
@@ -134,8 +142,7 @@ pub struct TerminalWarning {
 }
 
 impl TerminalWarning {
-    /// Create a new warning with all fields.
-    fn new(
+    pub(crate) fn new(
         category: WarningCategory,
         message: &str,
         fix: Option<&str>,
@@ -151,47 +158,52 @@ impl TerminalWarning {
     }
 }
 
-/// Summarize a list of terminal warnings into a single [`StartupWarning`]
-/// for the welcome screen. Returns `None` if there are no warnings or if
-/// none of the warnings are in the allow-list of safe-to-surface categories.
-///
-/// The welcome screen doesn't need to know what's wrong -- only that
-/// something is wrong and where to go for details.
+/// Summarize a list of terminal warnings into a single [`StartupWarning`] for the welcome screen.
+/// Returns `None` if there are no warnings or none are in the allow-list of categories safe to show.
+/// The welcome screen doesn't need to know what's wrong, only that something is wrong and where to go for details.
 pub fn summarize_warnings(
     warnings: &[TerminalWarning],
     is_ssh: bool,
 ) -> Option<crate::startup::StartupWarning> {
+    actionable_warning_summary(warnings, is_ssh)
+        .map(crate::startup::ActionableStartupWarning::into_warning)
+}
+
+fn actionable_warning_summary(
+    warnings: &[TerminalWarning],
+    is_ssh: bool,
+) -> Option<crate::startup::ActionableStartupWarning> {
     if !is_ssh {
         return None;
     }
-    summarize_warnings_inner(warnings)
-}
-
-fn summarize_warnings_inner(
-    warnings: &[TerminalWarning],
-) -> Option<crate::startup::StartupWarning> {
-    // Allow-list of categories where detection is a direct tmux subprocess
-    // query that only triggers on an explicit non-good value, and the fix is
-    // a single config line. Other categories stay suppressed until their
-    // false-positive rate is characterized.
+    // Allow-list of categories where detection is a direct tmux subprocess query that only triggers on an explicit non-good value
+    // Each fix is a single config line
+    // Other categories stay suppressed until their false-positive rate is characterized
     warnings.iter().find(|w| {
         matches!(
             w.category,
             WarningCategory::TmuxExtendedKeysOff | WarningCategory::DcsPassthrough
         )
     })?;
-    Some(crate::startup::StartupWarning {
-        severity: crate::startup::WarningSeverity::Warning,
-        message: "Clipboard may be unreachable.".to_string(),
-        action: Some("See /terminal-setup for potential fixes.".to_string()),
-    })
+    let ids = warnings
+        .iter()
+        .filter(|warning| {
+            matches!(
+                warning.category,
+                WarningCategory::TmuxExtendedKeysOff | WarningCategory::DcsPassthrough
+            )
+        })
+        .filter_map(|warning| view::id_for(warning.category));
+    Some(crate::startup::ActionableStartupWarning::new(
+        crate::startup::WarningSeverity::Warning,
+        "Clipboard may be unreachable.",
+        ids,
+    ))
 }
 
 /// Collect all applicable startup warnings for the current terminal context.
-///
-/// This is the primary entry point for the diagnostics engine. It returns
-/// structured warnings as data — no stderr output, no sleep, no side effects.
-///
+/// This is the primary entry point for the diagnostics engine.
+/// It returns structured warnings as data: no stderr output, no sleep, no side effects.
 pub fn collect_startup_warnings(snapshot: &probes::ProbeSnapshot<'_>) -> Vec<TerminalWarning> {
     collect_startup_warnings_from(
         snapshot.terminal,
@@ -207,48 +219,57 @@ pub(crate) fn collect_startup_warnings_from(
 ) -> Vec<TerminalWarning> {
     let mut warnings = Vec::new();
 
-    // Apple Terminal.app does not support OSC 52. Over SSH, this means
-    // clipboard writes can never reach the user's local machine.
+    // Apple Terminal.app does not support OSC 52
+    // Over SSH, this means clipboard writes can never reach the user's local machine
     if ctx.brand == TerminalName::AppleTerminal && ctx.is_ssh {
-        warnings.push(TerminalWarning::new(
+        let mut warning = TerminalWarning::new(
             WarningCategory::UnsupportedTerminal,
-            "macOS Terminal does not support clipboard escape sequences (OSC 52) \
-             -- copy over SSH will not work.",
+            "Apple Terminal doesn't support OSC 52, so clipboard copy over SSH is unavailable",
             None,
             None,
-        ));
+        );
+        warning.note = Some(
+            "Grok also saves each copy to the backup file shown in the copy message. To copy \
+             directly, run `grok wrap ssh <host>` on your local computer or use a terminal that \
+             supports OSC 52. You can also use `/copy <file>` or `/minimal`."
+                .to_owned(),
+        );
+        warnings.push(warning);
     }
 
     // Byobu-on-screen: best-effort warning, no further tmux-specific checks.
     if ctx.byobu == Some(ByobuBackend::Screen) {
-        warnings.push(TerminalWarning::new(
+        let mut warning = TerminalWarning::new(
             WarningCategory::ByobuScreen,
-            "Byobu with GNU screen backend -- clipboard and display support is best-effort",
+            "Byobu is using GNU screen, which has limited clipboard and display support",
             None,
             None,
-        ));
+        );
+        warning.note = Some(
+            "Switch Byobu to its tmux backend, then restart or reattach the session. \
+             tmux-specific fixes apply only after you switch backends."
+                .to_owned(),
+        );
+        warnings.push(warning);
         return warnings;
     }
 
-    // tmux control-mode warning — the message reflects the effective
-    // fullscreen state so callers that force fullscreen in control mode
-    // (e.g. `alt_screen = "always"`) see an accurate warning rather than a
-    // blanket "inline mode" claim.
+    // tmux control-mode warning: the message reflects the effective fullscreen state
+    // Callers that force fullscreen in control mode (e.g. `alt_screen = "always"`) see an accurate warning rather than a blanket "inline mode" claim.
     if ctx.is_tmux_backed() && matches!(tmux.control_mode, probes::TmuxProbeResult::Available(true))
     {
         let message = match fullscreen_active {
-            Some(true) => {
-                "tmux control mode detected -- fullscreen may be unreliable in control mode"
-            }
-            Some(false) => "tmux control mode detected -- running in degraded inline mode",
-            None => "tmux control mode detected -- terminal display may be degraded",
+            Some(true) => "Fullscreen may be unreliable in tmux control mode",
+            Some(false) => "Grok is using inline mode because tmux control mode limits fullscreen",
+            None => "Display may be limited in tmux control mode",
         };
-        warnings.push(TerminalWarning::new(
-            WarningCategory::ControlMode,
-            message,
-            None,
-            None,
-        ));
+        let mut warning = TerminalWarning::new(WarningCategory::ControlMode, message, None, None);
+        warning.note = Some(
+            "If display problems continue, connect with a regular tmux client instead of \
+             control mode."
+                .to_owned(),
+        );
+        warnings.push(warning);
     }
 
     // Resolve tmux config path once for all tmux-related warnings below.
@@ -259,48 +280,30 @@ pub(crate) fn collect_startup_warnings_from(
         warnings.extend(diagnose_clipboard_from_facts(tmux, &config_path));
     }
 
-    if ctx.kitty_skip_reason() == Some("tmux_extended_keys_off") {
+    if ctx.is_tmux_backed()
+        && matches!(
+            &tmux.extended_keys,
+            probes::TmuxProbeResult::Available(value) if value == "off"
+        )
+    {
         let mut warning = TerminalWarning::new(
             WarningCategory::TmuxExtendedKeysOff,
-            "tmux extended-keys is off -- modifier key combinations may not reach the pager",
+            "`extended-keys` is off in tmux, so some shortcuts may not work",
             Some("set -g extended-keys on"),
             Some(&config_path),
         );
-        // Existing tmux sessions cache the option; without an explicit
-        // reload the user will edit the config, see no change, and
-        // conclude the fix is broken.
-        warning.note = Some(format!(
-            "Then reload tmux: `tmux source-file {config_path}` (or detach and reattach)."
-        ));
+        // Existing tmux sessions cache the option
+        // Without an explicit reload the user will edit the config, see no change, and conclude the fix is broken
+        warning.note = Some(tmux_reload_note(&config_path));
         warnings.push(warning);
     }
 
     warnings
 }
 
-/// Warn when WezTerm is running without the Kitty keyboard protocol.
-///
-/// WezTerm ships `enable_kitty_keyboard = false` by default, so the pager's
-/// runtime probe fails and no enhancement flags are pushed. Without KKP,
-/// Shift+Enter arrives as a bare `CR` (submits instead of inserting a
-/// newline), and WezTerm's default Alt+Enter binding (ToggleFullScreen)
-/// swallows the usual fallback chord before it reaches the PTY.
-///
-/// WezTerm is recognized two ways:
-/// - env detection (`ctx.brand`) for local sessions, and
-/// - the async XTVERSION self-report (`xtversion_payload`) for SSH
-///   sessions, where `TERM_PROGRAM` isn't forwarded and the brand falls
-///   back to `Unknown`. The reply arrives through the event loop after
-///   startup, so this path lights up for `/doctor` (and any warning pass
-///   re-run after the reply landed) rather than the very
-///   first startup banner.
-///
-/// `kitty_flags_pushed` is the runtime negotiation outcome from
-/// `init_terminal` (passed in so this stays a pure, testable function).
-/// Returns `None` when KKP is active, when the terminal isn't WezTerm, or
-/// when a non-WezTerm [`TerminalContext::kitty_skip_reason`] applies (e.g.
-/// tmux) — in that case the wezterm.lua fix alone wouldn't help and other
-/// warnings cover it.
+/// Warn when WezTerm is running without the Kitty keyboard protocol. WezTerm ships `enable_kitty_keyboard = false`
+/// by default, so the pager's runtime probe fails and no enhancement flags are pushed. Without KKP, Shift+Enter
+/// arrives as a bare `CR` and submits instead of inserting a newline.
 pub fn wezterm_kitty_keyboard_warning(
     snapshot: &probes::ProbeSnapshot<'_>,
 ) -> Option<TerminalWarning> {
@@ -346,27 +349,27 @@ pub(crate) fn wezterm_kitty_keyboard_warning_from(
     if shape == WezTermShape::SshXtversion {
         let mut warning = TerminalWarning::new(
             WarningCategory::WezTermKittyKeyboardOff,
-            "WezTerm over SSH: Shift+Enter can't insert newlines",
+            "Shift+Enter can't insert a newline in WezTerm over SSH",
             None,
             None,
         );
         warning.note = Some(
-            "Type `\\` then Enter to insert a newline. The pager doesn't negotiate the \
-             kitty keyboard protocol over SSH yet; `enable_kitty_keyboard = true` in \
-             wezterm.lua fixes local WezTerm sessions only."
+            "For this session, type `\\` and then press Enter. Grok can't negotiate the Kitty \
+             keyboard protocol over SSH yet. `enable_kitty_keyboard = true` applies only to \
+             local WezTerm sessions."
                 .to_string(),
         );
         return Some(warning);
     }
     let mut warning = TerminalWarning::new(
         WarningCategory::WezTermKittyKeyboardOff,
-        "WezTerm: Shift+Enter can't insert newlines (kitty keyboard protocol is off)",
+        "Shift+Enter can't insert a newline because WezTerm's Kitty keyboard protocol is off",
         Some("config.enable_kitty_keyboard = true"),
         Some("~/.config/wezterm/wezterm.lua"),
     );
     warning.note = Some(
-        "Restart WezTerm after the change. Until then, type `\\` then Enter to insert \
-         a newline."
+        "Restart WezTerm after changing this setting. Until then, type `\\` and then press \
+         Enter to insert a newline."
             .to_string(),
     );
     Some(warning)
@@ -388,38 +391,22 @@ fn sandbox_profile_conflict_warning_from(conflicts: Vec<String>) -> Option<Termi
     Some(TerminalWarning {
         category: WarningCategory::SandboxProfileConflict,
         message: format!(
-            "Your project sandbox profile conflicts with user config.\nProfile: {profiles}\nProject config: .grok/sandbox.toml\nUser config: ~/.grok/sandbox.toml"
+            "Project and user sandbox settings define these profiles differently: {profiles}"
         ),
-        fix: Some("Using the user profile instead.".to_string()),
+        fix: None,
         config_path: None,
-        note: None,
+        note: Some(format!(
+            "Grok is using the user profile. Compare `.grok/sandbox.toml` with {}, then rename \
+             or remove the conflicting project profile. Project settings can add profile names \
+             but can't redefine a user profile.",
+            crate::util::display_user_grok_path(xai_grok_config::SANDBOX_CONFIG_FILENAME)
+        )),
     })
 }
 
-/// Pure SSH `grok wrap` recommendation — suggests launching the session
-/// through `grok wrap ssh <host>` on the user's local machine, which gives a
-/// remote session reliable clipboard forwarding plus terminal-mode restore
-/// when the connection drops.
-///
-/// Gates (all must hold):
-/// - `is_ssh` — the session runs over SSH ([`TerminalContext::is_ssh`]);
-/// - `!osc52_sink_active` — no wrap is already capturing our output. `grok
-///   wrap` advertises its OSC 52 sink through the SSH hop via an env var
-///   (see `clipboard::osc52_sink_active`), so once a user adopts wrap the
-///   hint silences itself with no further bookkeeping. Env-based, so stale
-///   under tmux (panes inherit the server's env at server start): a server
-///   started before wrap misses the sink and the hint fires despite wrap,
-///   and one started under wrap keeps suppressing after wrap is gone —
-///   accepted, the same exposure the SSH env checks already live with;
-/// - `!is_official_vscode_remote` — a VS Code remote integrated terminal is
-///   not a plain ssh terminal the user could wrap.
-///
-/// This detector describes environment shape only; the
-/// `[ui.contextual_hints].ssh_wrap` policy gate is applied by the ephemeral
-/// tip's trigger (`AppView::maybe_trigger_ssh_wrap_tip`), while
-/// `/doctor` deliberately lists the recommendation unconditionally.
-/// All inputs are injected so tests never touch ambient env (pattern:
-/// [`diagnose_wayland_data_control`]).
+/// Pure SSH `grok wrap` recommendation: suggests launching the session through `grok wrap ssh <host>` on the user's
+/// local machine. Gates (all must hold). This detector only describes the environment. All inputs are injected so
+/// tests never touch ambient env (pattern: [`diagnose_wayland_data_control`]).
 pub fn ssh_wrap_hint(
     is_ssh: bool,
     osc52_sink_active: bool,
@@ -430,102 +417,129 @@ pub fn ssh_wrap_hint(
     }
     let mut warning = TerminalWarning::new(
         WarningCategory::SshWithoutWrap,
-        "Running over SSH without `grok wrap` -- clipboard copies depend on the \
-         terminal's escape-sequence support, and a dropped connection can leave \
-         your local terminal in a bad state",
+        "Use local SSH wrapping for more reliable clipboard copy and terminal recovery",
         Some("grok wrap ssh <host>"),
         None,
     );
     warning.note = Some(
-        "Run it on your local machine in place of plain `ssh` -- it forwards \
-         clipboard copies to your local system and restores terminal modes if \
-         the connection drops."
+        "Run this on your local computer instead of plain `ssh`. It forwards copies to your \
+         local clipboard and restores terminal modes if the connection drops."
             .to_string(),
     );
     Some(warning)
 }
 
-/// Assemble the welcome-screen startup warning list.
-///
-/// The welcome screen renders a single entry — the severity-aware pick from
-/// `startup::banner_warning`, whose doc owns the selection contract — so
-/// assemble order decides precedence among Warnings. The WezTerm kitty-keyboard
-/// warning (when present) goes **first**: a broken-local-input warning
-/// outranks the SSH clipboard advisories from [`summarize_warnings`]. The
-/// Wayland no-data-control warning follows the same bypass (surfaced locally
-/// — [`summarize_warnings`] is SSH-gated — but after WezTerm: broken input
-/// outranks focus-dependent copies). Keeping the banner copy here (instead of
-/// at the call site) ties it to the warnings so the surfaces can't drift.
+/// Assemble the welcome-screen startup warning list. The Wayland no-data-control warning also shows locally
+/// ([`summarize_warnings`] is SSH-gated) but sits after WezTerm. Keeping the banner copy here (instead of at the
+/// call site) ties it to the warnings so the two can't drift.
+fn actionable_assembled_warnings(
+    wezterm_warning: Option<&TerminalWarning>,
+    wayland_clipboard_warning: Option<&TerminalWarning>,
+    sandbox_profile_warning: Option<&TerminalWarning>,
+) -> Vec<crate::startup::ActionableStartupWarning> {
+    let mut warnings = Vec::new();
+    if sandbox_profile_warning.is_some() {
+        warnings.push(crate::startup::ActionableStartupWarning::new(
+            crate::startup::WarningSeverity::Warning,
+            "Project sandbox settings conflict with your settings.",
+            [SANDBOX_PROFILE_CONFLICT_ID],
+        ));
+    }
+    if wayland_clipboard_warning.is_some() {
+        warnings.insert(
+            0,
+            crate::startup::ActionableStartupWarning::new(
+                crate::startup::WarningSeverity::Warning,
+                "Copies need this terminal to stay focused.",
+                [DiagnosticId::new("terminal", "wayland-data-control")],
+            ),
+        );
+    }
+    if wezterm_warning.is_some() {
+        warnings.insert(
+            0,
+            crate::startup::ActionableStartupWarning::new(
+                crate::startup::WarningSeverity::Warning,
+                "Shift+Enter can't insert newlines in WezTerm.",
+                [DiagnosticId::new("terminal", "wezterm-kitty")],
+            ),
+        );
+    }
+    warnings
+}
+
 pub fn assemble_startup_warnings(
     wezterm_warning: Option<&TerminalWarning>,
     wayland_clipboard_warning: Option<&TerminalWarning>,
     sandbox_profile_warning: Option<&TerminalWarning>,
     mut summarized: Vec<crate::startup::StartupWarning>,
 ) -> Vec<crate::startup::StartupWarning> {
-    if let Some(w) = sandbox_profile_warning {
-        summarized.insert(
-            0,
-            crate::startup::StartupWarning {
-                severity: crate::startup::WarningSeverity::Warning,
-                message: w.message.clone(),
-                action: w.fix.clone(),
-            },
-        );
-    }
-    if wayland_clipboard_warning.is_some() {
-        summarized.insert(
-            0,
-            crate::startup::StartupWarning {
-                severity: crate::startup::WarningSeverity::Warning,
-                message: "Copies need this terminal to stay focused.".to_string(),
-                action: Some("See /terminal-setup for details.".to_string()),
-            },
-        );
-    }
-    if wezterm_warning.is_some() {
-        summarized.insert(
-            0,
-            crate::startup::StartupWarning {
-                severity: crate::startup::WarningSeverity::Warning,
-                message: "Shift+Enter newlines need a WezTerm config change.".to_string(),
-                action: Some("See /terminal-setup for the fix.".to_string()),
-            },
-        );
+    let actionable = actionable_assembled_warnings(
+        wezterm_warning,
+        wayland_clipboard_warning,
+        sandbox_profile_warning,
+    );
+    for warning in actionable.into_iter().rev() {
+        summarized.insert(0, warning.into_warning());
     }
     summarized
 }
 
-/// Returns `true` if the terminal brand is known to support CSI focus-tracking
-/// events (`\x1b[?1004h` / focus-in / focus-out sequences).
+/// Returns `true` if the terminal brand is known to support CSI focus-tracking events (`\x1b[?1004h` / focus-in / focus-out sequences).
 fn supports_focus_tracking(brand: TerminalName) -> bool {
     brand != TerminalName::AppleTerminal && !brand.is_capability_unclassified()
 }
 
 /// Collect notification-specific startup warnings.
 ///
-/// These complement the general terminal warnings from
-/// [`collect_startup_warnings`] and depend on the resolved notification
-/// protocol and condition.
+/// These complement the general terminal warnings from [`collect_startup_warnings`] and depend on the resolved notification protocol and condition.
 pub fn collect_notification_warnings(
     snapshot: &probes::ProbeSnapshot<'_>,
+    protocol: NotificationProtocol,
+    condition: NotificationCondition,
+) -> Vec<TerminalWarning> {
+    collect_notification_warnings_with_method(
+        snapshot,
+        NotificationMethod::Auto,
+        protocol,
+        condition,
+    )
+}
+
+pub(crate) fn collect_notification_warnings_with_method(
+    snapshot: &probes::ProbeSnapshot<'_>,
+    method: NotificationMethod,
     protocol: NotificationProtocol,
     condition: NotificationCondition,
 ) -> Vec<TerminalWarning> {
     let ctx = snapshot.terminal;
     let mut warnings = Vec::new();
 
-    // Protocol fallback: BEL selected for an unknown terminal in auto mode.
-    if protocol == NotificationProtocol::Bel && ctx.brand == TerminalName::Unknown {
-        warnings.push(TerminalWarning::new(
-            WarningCategory::NotificationProtocolFallback,
-            "notification protocol fell back to BEL -- terminal not recognized",
-            None,
-            None,
-        ));
+    if method == NotificationMethod::None {
+        return warnings;
     }
 
-    // tmux + OSC protocol: allow-passthrough must be on or OSC notification
-    // sequences wrapped in DCS passthrough will be silently dropped.
+    // Protocol fallback: BEL selected for an unknown terminal in auto mode.
+    if method == NotificationMethod::Auto
+        && protocol == NotificationProtocol::Bel
+        && ctx.brand == TerminalName::Unknown
+    {
+        let mut warning = TerminalWarning::new(
+            WarningCategory::NotificationProtocolFallback,
+            "Grok is using the terminal bell because the terminal was not recognized",
+            None,
+            None,
+        );
+        warning.note = Some(format!(
+            "If the bell works for you, no change is needed. Otherwise, set `method` in \
+             `[ui.notifications]` in {} to a protocol your terminal supports. Set it to `none` \
+             to turn off terminal notifications.",
+            crate::util::display_user_grok_path(xai_grok_config::USER_CONFIG_FILENAME)
+        ));
+        warnings.push(warning);
+    }
+
+    // tmux with an OSC protocol: allow-passthrough must be on or OSC notification sequences wrapped in DCS passthrough will be silently dropped
     if ctx.is_tmux_backed()
         && matches!(
             protocol,
@@ -535,27 +549,86 @@ pub fn collect_notification_warnings(
         && !matches!(val.as_str(), "on" | "all")
     {
         let config_path = ctx.tmux_config_path();
-        warnings.push(TerminalWarning::new(
+        let mut warning = TerminalWarning::new(
             WarningCategory::DcsPassthrough,
-            "tmux allow-passthrough is off -- OSC notifications will not reach the terminal",
-            Some("set -g allow-passthrough on"),
+            "`allow-passthrough` is off in tmux, so terminal notifications are blocked",
+            Some("set -wg allow-passthrough on"),
             Some(&config_path),
-        ));
+        );
+        warning.note = Some(tmux_reload_note(&config_path));
+        warnings.push(warning);
     }
 
-    // Focus tracking: if the terminal doesn't support it and the condition
-    // is "unfocused", notifications will never fire because the pager will
-    // always think the window is focused.
+    // Focus tracking: if the terminal doesn't support it and the condition is "unfocused", notifications will never fire
+    // The pager will always think the window is focused
     if condition == NotificationCondition::Unfocused && !supports_focus_tracking(ctx.brand) {
-        warnings.push(TerminalWarning::new(
+        let mut warning = TerminalWarning::new(
             WarningCategory::FocusTrackingUnavailable,
-            "focus tracking may not be supported -- unfocused notifications may not fire",
-            Some("set condition = \"always\" in [ui.notifications]"),
-            None,
-        ));
+            "This terminal may not report focus changes, so notifications set to `unfocused` may not appear",
+            Some("condition = \"always\" in [ui.notifications]"),
+            Some(&crate::util::display_user_grok_path(
+                xai_grok_config::USER_CONFIG_FILENAME,
+            )),
+        );
+        warning.note = Some(
+            "Use `always` to notify whether or not the terminal is focused. Use `never` or \
+             `method = \"none\"` to turn notifications off."
+                .to_owned(),
+        );
+        warnings.push(warning);
     }
 
     warnings
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TuiRuntimeRequest<'a> {
+    pub workspace: &'a Path,
+    pub notification_method: NotificationMethod,
+    pub notification_protocol: NotificationProtocol,
+    pub notification_condition: NotificationCondition,
+}
+
+/// Interpret current TUI-only notification and sandbox evidence as findings.
+pub(crate) fn collect_tui_runtime_findings(
+    snapshot: &probes::ProbeSnapshot<'_>,
+    method: NotificationMethod,
+    protocol: NotificationProtocol,
+    condition: NotificationCondition,
+    workspace: &Path,
+) -> Vec<DiagnosticFinding> {
+    collect_notification_warnings_with_method(snapshot, method, protocol, condition)
+        .into_iter()
+        .filter_map(view::finding_from_warning)
+        .chain(sandbox_profile_conflict_warning(workspace).and_then(view::finding_from_warning))
+        .collect()
+}
+
+pub(crate) fn merge_tui_runtime_findings(
+    report: &mut DiagnosticReport,
+    runtime_findings: impl IntoIterator<Item = DiagnosticFinding>,
+) {
+    for runtime_finding in runtime_findings {
+        if let Some(existing) = report
+            .findings
+            .iter_mut()
+            .find(|finding| finding.id == runtime_finding.id)
+        {
+            if existing.id == DiagnosticId::new("terminal", "dcs-passthrough") {
+                existing.message = runtime_finding.message;
+                existing.note = Some(match existing.note.take() {
+                    Some(note) => format!("{note} OSC terminal notifications are also blocked."),
+                    None => "OSC terminal notifications are also blocked.".to_owned(),
+                });
+            }
+        } else {
+            report.findings.push(runtime_finding);
+        }
+    }
+}
+
+fn tmux_reload_note(config_path: &str) -> String {
+    format!("Reload tmux with `tmux source-file {config_path}`, or restart the tmux server.")
 }
 
 fn diagnose_clipboard_from_facts(
@@ -582,21 +655,8 @@ fn diagnose_clipboard_from_facts(
     )
 }
 
-/// Pure clipboard diagnostic logic — determines which tmux clipboard settings
-/// are misconfigured and returns structured warnings.
-///
-/// **Query-failure semantics:** `None` for `set_clipboard` or
-/// `allow_passthrough` means the tmux query could not obtain a value (e.g. the
-/// tmux server is unreachable or the option is unset).  This is *not* proof
-/// that the setting is disabled, so `None` does **not** trigger a
-/// misconfiguration warning.  Only an explicit non-good value (e.g. `"off"`)
-/// produces a warning with remediation guidance.
-///
-/// - `set_clipboard`: value of `set-clipboard` (`None` = query unavailable).
-/// - `passthrough_exists`: whether the tmux server knows the `allow-passthrough`
-///   option (introduced in tmux 3.3; older versions don't have it).
-/// - `allow_passthrough`: value of `allow-passthrough` when it exists.
-/// - `config_path`: the tmux config file path for fix guidance.
+/// That is not proof the setting is disabled, so `None` does not trigger a misconfiguration warning. Only an
+/// explicit non-good value produces a warning with remediation guidance. older versions don't have it).
 pub fn diagnose_clipboard_from_values(
     set_clipboard: Option<&str>,
     passthrough_exists: bool,
@@ -605,52 +665,45 @@ pub fn diagnose_clipboard_from_values(
 ) -> Vec<TerminalWarning> {
     let mut warnings = Vec::new();
 
-    // set-clipboard: required for OSC 52 passthrough so the pager can write to
-    // the user's local clipboard.
-    //
-    // `None` = query failed or value unavailable → do not claim it is disabled.
+    // set-clipboard: required for OSC 52 passthrough so the pager can write to the user's local clipboard
+    // A `None` means the query failed or the value is unavailable, so do not claim it is disabled
     // Only warn when the query returned an explicit non-good value.
     if let Some(val) = set_clipboard
         && !matches!(val, "on" | "external")
     {
-        warnings.push(TerminalWarning::new(
+        let mut warning = TerminalWarning::new(
             WarningCategory::Clipboard,
-            "OSC 52 clipboard passthrough is disabled",
+            "`set-clipboard` is off in tmux, so OSC 52 clipboard copies are blocked",
             Some("set -g set-clipboard on"),
             Some(config_path),
-        ));
+        );
+        warning.note = Some(tmux_reload_note(config_path));
+        warnings.push(warning);
     }
 
     // allow-passthrough: needed for DCS passthrough of OSC 52 in nested tmux.
-    // This option was introduced in tmux 3.3. Before 3.3, DCS passthrough
-    // worked unconditionally, so we only warn when the option actually exists.
-    //
-    // Same query-failure semantics: `None` does not produce a warning.
+    // This option was introduced in tmux 3.3. Before 3.3, DCS passthrough worked unconditionally, so we only warn when the option actually exists.
+    // As above, a `None` query result does not produce a warning
     if passthrough_exists
         && let Some(val) = allow_passthrough
         && !matches!(val, "on" | "all")
     {
-        warnings.push(TerminalWarning::new(
+        let mut warning = TerminalWarning::new(
             WarningCategory::DcsPassthrough,
-            "DCS passthrough is disabled (needed for nested clipboard)",
-            Some("set -g allow-passthrough on"),
+            "`allow-passthrough` is off in tmux, which can block clipboard copies in nested sessions",
+            Some("set -wg allow-passthrough on"),
             Some(config_path),
-        ));
+        );
+        warning.note = Some(tmux_reload_note(config_path));
+        warnings.push(warning);
     }
 
     warnings
 }
 
-/// Pure Wayland clipboard diagnostic — flags the focus-dependent copy shape.
-///
-/// Warns only when the session is Wayland AND the compositor lacks the
-/// data-control protocol: without it every native write (arboard via the
-/// XWayland bridge, `wl-copy`'s fallback) needs the terminal focused until the
-/// write completes, so alt-tabbing mid-copy loses the copy. When `wl-copy` is
-/// also missing, the fix suggests installing wl-clipboard — a partial
-/// mitigation (its verified write is the most reliable non-data-control
-/// route). No warning when data-control is present (copies are focus-free) or
-/// off Wayland.
+/// Warns only when the session is Wayland and the compositor lacks the data-control protocol. That is a partial
+/// mitigation: its verified write is the most reliable route without data-control. No warning when data-control is
+/// present (copies are focus-free) or off Wayland.
 pub fn diagnose_wayland_data_control(
     is_wayland: bool,
     data_control: bool,
@@ -659,15 +712,19 @@ pub fn diagnose_wayland_data_control(
     if !is_wayland || data_control {
         return None;
     }
-    let fix = (!wl_copy_available)
-        .then_some("sudo apt install wl-clipboard  (or your distro's equivalent)");
-    Some(TerminalWarning::new(
+    let fix = (!wl_copy_available).then_some("sudo apt install wl-clipboard");
+    let mut warning = TerminalWarning::new(
         WarningCategory::WaylandNoDataControl,
-        "Wayland compositor without the data-control clipboard protocol -- \
-         keep the terminal focused while copying until the copy toast confirms",
+        "Clipboard copies may fail if you switch away from this Wayland terminal",
         fix,
         None,
-    ))
+    );
+    warning.note = Some(
+        "Keep this terminal focused until the copy message appears. If your distribution does \
+         not use apt, install the `wl-clipboard` package with its package manager."
+            .to_owned(),
+    );
+    Some(warning)
 }
 
 pub fn diagnose_wayland_data_control_from_snapshot(
@@ -764,21 +821,7 @@ pub fn format_clipboard_diagnostics(input: ClipboardDiagnosticsInput<'_>) -> Cli
         ClipboardDelivery::Unverified => "unverified",
         ClipboardDelivery::Failed => "unavailable",
     };
-    let fix = match delivery {
-        ClipboardDelivery::Confirmed => None,
-        ClipboardDelivery::Unverified if input.is_ssh => {
-            Some("grok wrap <ssh command> or /minimal")
-        }
-        ClipboardDelivery::Unverified if input.container_no_display => {
-            Some("grok wrap <command> or /minimal")
-        }
-        ClipboardDelivery::Unverified => Some("grok wrap or /minimal"),
-        ClipboardDelivery::Failed if input.is_ssh => Some("grok wrap <ssh command> or /minimal"),
-        ClipboardDelivery::Failed if input.container_no_display => {
-            Some("grok wrap <command> or /minimal")
-        }
-        ClipboardDelivery::Failed => Some("/minimal"),
-    };
+    let has_issue = !delivery.is_confirmed();
 
     let mut out = String::from("Clipboard\n");
     out.push_str(&format!("  native       {native}\n"));
@@ -796,84 +839,118 @@ pub fn format_clipboard_diagnostics(input: ClipboardDiagnosticsInput<'_>) -> Cli
         ));
     }
     out.push_str(&format!("  status       {status}\n"));
-    if let Some(fix) = fix {
-        out.push_str(&format!("  fix          {fix}\n"));
+    if has_issue {
+        out.push_str("  action       Run /doctor for details and fixes\n");
     }
     ClipboardDiagnostics {
         text: out,
-        has_issue: !delivery.is_confirmed(),
+        has_issue,
     }
 }
 
 /// Explicit `/doctor` warning when truecolor themes are locked out.
 ///
-/// Not in `collect_startup_warnings` — limited color is normal on some
-/// emulators and would spam the welcome banner.
+/// Not in `collect_startup_warnings`: limited color is normal on some emulators and would spam the welcome banner.
 pub fn color_support_warning(
-    level: ColorLevel,
+    level: probes::RuntimeEvidence<ColorLevel>,
     brand: TerminalName,
+    color_passthrough: TmuxColorPassthrough,
     is_tmux_backed: bool,
     tmux_config_path: &str,
 ) -> Option<TerminalWarning> {
+    if level == probes::RuntimeEvidence::Available(ColorLevel::None) {
+        let mut warning = TerminalWarning::new(
+            WarningCategory::LimitedColorSupport,
+            "Colors are off because `NO_COLOR` is set",
+            None,
+            None,
+        );
+        warning.note = Some("Unset `NO_COLOR`, then restart Grok.".to_string());
+        return Some(warning);
+    }
+
+    // Checked before the detected level is consulted at all: the level says what Grok emits, which is a different question from what survives tmux
+    // A truecolor detection is not evidence that truecolor reaches the terminal
+    // A session with no color evidence (piped `grok doctor`) still has a clamping client worth reporting
+    if color_passthrough == TmuxColorPassthrough::Reduced {
+        let mut warning = TerminalWarning::new(
+            WarningCategory::TmuxColorReduced,
+            "tmux is reducing 24-bit color to this client's palette, so themes look washed out",
+            Some("set -as terminal-features \",*:RGB\""),
+            Some(tmux_config_path),
+        );
+        warning.note = Some(format!(
+            "Run `tmux source-file {tmux_config_path}`, then detach and reattach: the server \
+             reads the option only on reload, and a client fixes its color depth only at attach. \
+             If Grok still reports less than truecolor afterwards, also add `set -g \
+             default-terminal \"tmux-256color\"` and `export COLORTERM=truecolor` to your shell \
+             startup file."
+        ));
+        return Some(warning);
+    }
+
+    let probes::RuntimeEvidence::Available(level) = level else {
+        return None;
+    };
     if level.has_truecolor() {
         return None;
     }
 
-    if level == ColorLevel::None {
-        let mut warning = TerminalWarning::new(
-            WarningCategory::LimitedColorSupport,
-            "NO_COLOR set -- themed colors disabled",
-            None,
-            None,
-        );
-        warning.note = Some("Unset NO_COLOR and restart Grok.".to_string());
-        return Some(warning);
-    }
-
-    let level_label = level.as_str();
+    let level_label = level.as_ref();
 
     if brand == TerminalName::AppleTerminal {
         let mut warning = TerminalWarning::new(
             WarningCategory::LimitedColorSupport,
-            "Terminal.app is 256-color -- truecolor themes unavailable",
+            "Apple Terminal supports 256 colors, so truecolor themes are unavailable",
             None,
             None,
         );
-        warning.note = Some("Switch to a truecolor terminal (e.g. Ghostty).".to_string());
+        warning.note = Some("Use a terminal that supports truecolor, such as Ghostty.".to_string());
         return Some(warning);
     }
 
     if is_tmux_backed {
         let mut warning = TerminalWarning::new(
             WarningCategory::LimitedColorSupport,
-            &format!("Color level is {level_label} -- truecolor themes unavailable"),
+            &format!(
+                "This terminal reports {level_label} color, so truecolor themes are unavailable"
+            ),
             Some("set -as terminal-features \",*:RGB\""),
             Some(tmux_config_path),
         );
         warning.note = Some(format!(
-            "Also: set -g default-terminal \"tmux-256color\"; export COLORTERM=truecolor; \
-             then `tmux source-file {tmux_config_path}`."
+            "In the same tmux config, also add `set -g default-terminal \"tmux-256color\"`. Add \
+             `export COLORTERM=truecolor` to your shell startup file. Then reload tmux with \
+             `tmux source-file {tmux_config_path}`, then detach and reattach, and restart Grok."
         ));
         return Some(warning);
     }
 
     let mut warning = TerminalWarning::new(
         WarningCategory::LimitedColorSupport,
-        &format!("Color level is {level_label} -- truecolor themes unavailable"),
+        &format!("This terminal reports {level_label} color, so truecolor themes are unavailable"),
         Some("export COLORTERM=truecolor"),
         None,
     );
-    warning.note = Some("Persist in ~/.zshrc / ~/.bashrc and restart Grok.".to_string());
+    warning.note = Some(
+        "Add this export to your shell startup file, such as `~/.zshrc` or `~/.bashrc`, then \
+         restart Grok."
+            .to_string(),
+    );
     Some(warning)
 }
-
-// ===========================================================================
-// Tests
-// ===========================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nth<T>(xs: &[T], i: usize) -> &T {
+        let Some(x) = xs.get(i) else {
+            panic!("expected index {i}, len {}", xs.len());
+        };
+        x
+    }
+
     use crate::terminal::{
         ByobuBackend, MultiplexerKind, TerminalContext, TerminalName, TmuxClientMeta,
     };
@@ -917,6 +994,10 @@ mod tests {
     }
 
     impl probes::TmuxOptionQuery for FakeTmuxQuery {
+        fn client_features(&self) -> probes::TmuxProbeResult<String> {
+            probes::TmuxProbeResult::Unavailable
+        }
+
         fn show_option(&self, option: &str) -> probes::TmuxProbeResult<String> {
             if let Some(error) = &self.error {
                 return probes::TmuxProbeResult::Error(error.clone());
@@ -974,6 +1055,7 @@ mod tests {
                 allow_passthrough_support: query.option_support("allow-passthrough"),
                 allow_passthrough: query.show_option("allow-passthrough"),
                 control_mode: probes::TmuxProbeResult::Available(control_mode),
+                client_features: probes::TmuxProbeResult::Unavailable,
             },
             wayland: probes::WaylandProbeFacts {
                 is_wayland: false,
@@ -1022,18 +1104,18 @@ mod tests {
 
     fn collect_notification_warnings(
         ctx: &TerminalContext,
+        method: NotificationMethod,
         protocol: NotificationProtocol,
         condition: NotificationCondition,
         query: &dyn probes::TmuxOptionQuery,
     ) -> Vec<TerminalWarning> {
-        super::collect_notification_warnings(
+        super::collect_notification_warnings_with_method(
             &test_snapshot(ctx, query, false, true, false, None),
+            method,
             protocol,
             condition,
         )
     }
-
-    // -- Test context builders ------------------------------------------------
 
     fn plain_terminal_ctx() -> TerminalContext {
         TerminalContext {
@@ -1100,10 +1182,6 @@ mod tests {
         }
     }
 
-    // =====================================================================
-    // diagnose_clipboard_from_values: pure clipboard logic
-    // =====================================================================
-
     fn clipboard_input(brand: TerminalName) -> ClipboardDiagnosticsInput<'static> {
         ClipboardDiagnosticsInput {
             route_native: true,
@@ -1131,7 +1209,7 @@ mod tests {
             "osc 52       unknown",
             "wrap         off",
             "status       unverified",
-            "fix          grok wrap <ssh command> or /minimal",
+            "action       Run /doctor for details and fixes",
         ] {
             assert!(
                 diagnostics.text.contains(expected),
@@ -1155,7 +1233,7 @@ mod tests {
         assert!(
             unsupported
                 .text
-                .contains("fix          grok wrap <ssh command> or /minimal")
+                .contains("action       Run /doctor for details and fixes")
         );
         assert!(unsupported.has_issue);
 
@@ -1230,7 +1308,7 @@ mod tests {
         assert!(
             container
                 .text
-                .contains("fix          grok wrap <command> or /minimal")
+                .contains("action       Run /doctor for details and fixes")
         );
 
         let remote_container = format_clipboard_diagnostics(ClipboardDiagnosticsInput {
@@ -1245,7 +1323,7 @@ mod tests {
         assert!(
             remote_container
                 .text
-                .contains("fix          grok wrap <ssh command> or /minimal")
+                .contains("action       Run /doctor for details and fixes")
         );
     }
 
@@ -1271,15 +1349,14 @@ mod tests {
     fn clipboard_off_is_flagged() {
         let w = diagnose_clipboard_from_values(Some("off"), true, Some("on"), "~/.tmux.conf");
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].category, WarningCategory::Clipboard);
-        assert_eq!(w[0].fix.as_deref(), Some("set -g set-clipboard on"));
-        assert_eq!(w[0].config_path.as_deref(), Some("~/.tmux.conf"));
+        assert_eq!(nth(&w, 0).category, WarningCategory::Clipboard);
+        assert_eq!(nth(&w, 0).fix.as_deref(), Some("set -g set-clipboard on"));
+        assert_eq!(nth(&w, 0).config_path.as_deref(), Some("~/.tmux.conf"));
     }
 
     #[test]
     fn clipboard_query_unavailable_does_not_warn() {
-        // `None` means the query failed — not proof that the setting is
-        // disabled.  No warning should be emitted.
+        // `None` means the query failed, not proof that the setting is disabled. No warning should be emitted.
         let w = diagnose_clipboard_from_values(None, true, Some("on"), "~/.tmux.conf");
         assert!(
             w.is_empty(),
@@ -1291,14 +1368,16 @@ mod tests {
     fn dcs_passthrough_off_is_flagged() {
         let w = diagnose_clipboard_from_values(Some("on"), true, Some("off"), "~/.tmux.conf");
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].category, WarningCategory::DcsPassthrough);
-        assert_eq!(w[0].fix.as_deref(), Some("set -g allow-passthrough on"));
+        assert_eq!(nth(&w, 0).category, WarningCategory::DcsPassthrough);
+        assert_eq!(
+            nth(&w, 0).fix.as_deref(),
+            Some("set -wg allow-passthrough on")
+        );
     }
 
     #[test]
     fn dcs_passthrough_query_unavailable_does_not_warn() {
-        // `allow_passthrough` query returned `None` — the probe could not
-        // obtain a value, so we must not claim the setting is disabled.
+        // `allow_passthrough` query returned `None`: the probe could not obtain a value, so we must not claim the setting is disabled
         let w = diagnose_clipboard_from_values(Some("on"), true, None, "~/.tmux.conf");
         assert!(
             w.is_empty(),
@@ -1316,15 +1395,15 @@ mod tests {
     fn clipboard_both_bad_produces_two_warnings() {
         let w = diagnose_clipboard_from_values(Some("off"), true, Some("off"), "~/.tmux.conf");
         assert_eq!(w.len(), 2);
-        assert_eq!(w[0].category, WarningCategory::Clipboard);
-        assert_eq!(w[1].category, WarningCategory::DcsPassthrough);
+        assert_eq!(nth(&w, 0).category, WarningCategory::Clipboard);
+        assert_eq!(nth(&w, 1).category, WarningCategory::DcsPassthrough);
     }
 
     #[test]
     fn clipboard_both_bad_old_tmux_produces_one_warning() {
         let w = diagnose_clipboard_from_values(Some("off"), false, None, "~/.tmux.conf");
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].category, WarningCategory::Clipboard);
+        assert_eq!(nth(&w, 0).category, WarningCategory::Clipboard);
     }
 
     #[test]
@@ -1332,18 +1411,17 @@ mod tests {
         let w =
             diagnose_clipboard_from_values(Some("off"), true, Some("on"), "~/.byobu/.tmux.conf");
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].config_path.as_deref(), Some("~/.byobu/.tmux.conf"));
+        assert_eq!(
+            nth(&w, 0).config_path.as_deref(),
+            Some("~/.byobu/.tmux.conf")
+        );
     }
-
-    // =====================================================================
-    // diagnose_wayland_data_control: pure Wayland clipboard logic
-    // =====================================================================
 
     #[test]
     fn wayland_no_data_control_warns() {
         let w = diagnose_wayland_data_control(true, false, true).expect("must warn");
         assert_eq!(w.category, WarningCategory::WaylandNoDataControl);
-        assert!(w.message.contains("focused"));
+        assert!(w.message.contains("switch away"));
         assert!(w.fix.is_none(), "wl-copy present: nothing to install");
     }
 
@@ -1370,12 +1448,6 @@ mod tests {
         assert!(diagnose_wayland_data_control(false, true, true).is_none());
     }
 
-    // =====================================================================
-    // collect_startup_warnings: full integration
-    // =====================================================================
-
-    // -- Plain terminal: no warnings ------------------------------------------
-
     #[test]
     fn plain_terminal_no_warnings() {
         let ctx = plain_terminal_ctx();
@@ -1383,8 +1455,6 @@ mod tests {
         let w = collect_startup_warnings(&ctx, &query, false, true);
         assert!(w.is_empty(), "Plain terminal should produce no warnings");
     }
-
-    // -- Healthy tmux: no warnings --------------------------------------------
 
     #[test]
     fn healthy_tmux_fullscreen_no_warnings() {
@@ -1402,8 +1472,6 @@ mod tests {
         assert!(w.is_empty(), "Healthy tmux inline should be quiet");
     }
 
-    // -- tmux clipboard misconfiguration --------------------------------------
-
     #[test]
     fn tmux_clipboard_off_warns() {
         let ctx = plain_tmux_ctx();
@@ -1413,8 +1481,8 @@ mod tests {
         };
         let w = collect_startup_warnings(&ctx, &query, false, true);
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].category, WarningCategory::Clipboard);
-        assert_eq!(w[0].config_path.as_deref(), Some("~/.tmux.conf"));
+        assert_eq!(nth(&w, 0).category, WarningCategory::Clipboard);
+        assert_eq!(nth(&w, 0).config_path.as_deref(), Some("~/.tmux.conf"));
     }
 
     #[test]
@@ -1426,8 +1494,8 @@ mod tests {
         };
         let w = collect_startup_warnings(&ctx, &query, false, true);
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].category, WarningCategory::DcsPassthrough);
-        assert_eq!(w[0].config_path.as_deref(), Some("~/.tmux.conf"));
+        assert_eq!(nth(&w, 0).category, WarningCategory::DcsPassthrough);
+        assert_eq!(nth(&w, 0).config_path.as_deref(), Some("~/.tmux.conf"));
     }
 
     #[test]
@@ -1440,22 +1508,20 @@ mod tests {
         };
         let w = collect_startup_warnings(&ctx, &query, false, true);
         assert_eq!(w.len(), 2);
-        assert_eq!(w[0].category, WarningCategory::Clipboard);
-        assert_eq!(w[1].category, WarningCategory::DcsPassthrough);
+        assert_eq!(nth(&w, 0).category, WarningCategory::Clipboard);
+        assert_eq!(nth(&w, 1).category, WarningCategory::DcsPassthrough);
     }
-
-    // -- tmux control mode ----------------------------------------------------
 
     #[test]
     fn tmux_control_mode_inline_warns_degraded() {
         let ctx = plain_tmux_ctx();
         let query = FakeTmuxQuery::healthy_modern();
-        // control_mode=true, fullscreen_active=false → inline degraded message.
+        // control_mode=true and fullscreen_active=false produce the degraded inline message
         let w = collect_startup_warnings(&ctx, &query, true, false);
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].category, WarningCategory::ControlMode);
+        assert_eq!(nth(&w, 0).category, WarningCategory::ControlMode);
         assert!(
-            w[0].message.contains("degraded inline"),
+            nth(&w, 0).message.contains("inline mode"),
             "Inline control-mode should mention degraded inline mode"
         );
     }
@@ -1464,16 +1530,16 @@ mod tests {
     fn tmux_control_mode_fullscreen_warns_unreliable() {
         let ctx = plain_tmux_ctx();
         let query = FakeTmuxQuery::healthy_modern();
-        // control_mode=true, fullscreen_active=true → fullscreen unreliable message.
+        // control_mode=true and fullscreen_active=true produce the "fullscreen unreliable" message
         let w = collect_startup_warnings(&ctx, &query, true, true);
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].category, WarningCategory::ControlMode);
+        assert_eq!(nth(&w, 0).category, WarningCategory::ControlMode);
         assert!(
-            w[0].message.contains("unreliable"),
+            nth(&w, 0).message.contains("unreliable"),
             "Fullscreen control-mode should warn about unreliable fullscreen"
         );
         assert!(
-            !w[0].message.contains("degraded inline"),
+            !nth(&w, 0).message.contains("inline mode"),
             "Fullscreen control-mode should NOT mention degraded inline mode"
         );
     }
@@ -1490,8 +1556,6 @@ mod tests {
         assert!(categories.contains(&WarningCategory::ControlMode));
         assert!(categories.contains(&WarningCategory::Clipboard));
     }
-
-    // -- Byobu-on-tmux -------------------------------------------------------
 
     #[test]
     fn byobu_tmux_healthy_no_warnings() {
@@ -1510,11 +1574,12 @@ mod tests {
         };
         let w = collect_startup_warnings(&ctx, &query, false, true);
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].category, WarningCategory::Clipboard);
-        assert_eq!(w[0].config_path.as_deref(), Some("~/.byobu/.tmux.conf"));
+        assert_eq!(nth(&w, 0).category, WarningCategory::Clipboard);
+        assert_eq!(
+            nth(&w, 0).config_path.as_deref(),
+            Some("~/.byobu/.tmux.conf")
+        );
     }
-
-    // -- Byobu-on-screen ------------------------------------------------------
 
     #[test]
     fn byobu_screen_warns_best_effort() {
@@ -1522,8 +1587,11 @@ mod tests {
         let query = FakeTmuxQuery::healthy_modern();
         let w = collect_startup_warnings(&ctx, &query, false, true);
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].category, WarningCategory::ByobuScreen);
-        assert!(w[0].fix.is_none(), "Byobu-screen has no actionable fix");
+        assert_eq!(nth(&w, 0).category, WarningCategory::ByobuScreen);
+        assert!(
+            nth(&w, 0).fix.is_none(),
+            "Byobu-screen has no actionable fix"
+        );
     }
 
     #[test]
@@ -1537,10 +1605,8 @@ mod tests {
         let w = collect_startup_warnings(&ctx, &query, false, true);
         // Only the ByobuScreen warning, no clipboard/DCS warnings.
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].category, WarningCategory::ByobuScreen);
+        assert_eq!(nth(&w, 0).category, WarningCategory::ByobuScreen);
     }
-
-    // -- Plain screen (no Byobu) ----------------------------------------------
 
     #[test]
     fn plain_screen_no_warnings() {
@@ -1553,8 +1619,6 @@ mod tests {
         );
     }
 
-    // -- Zellij ---------------------------------------------------------------
-
     #[test]
     fn zellij_no_warnings() {
         let ctx = zellij_ctx();
@@ -1566,15 +1630,16 @@ mod tests {
         );
     }
 
-    // -- Apple Terminal (unsupported OSC 52) ----------------------------------
-
     #[test]
     fn apple_terminal_ssh_warns() {
         let query = FakeTmuxQuery::healthy_modern();
         let warnings = collect_startup_warnings(&apple_terminal_ctx(true), &query, false, true);
         assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].category, WarningCategory::UnsupportedTerminal);
-        assert!(warnings[0].fix.is_none());
+        assert_eq!(
+            nth(&warnings, 0).category,
+            WarningCategory::UnsupportedTerminal
+        );
+        assert!(nth(&warnings, 0).fix.is_none());
     }
 
     #[test]
@@ -1582,23 +1647,6 @@ mod tests {
         let query = FakeTmuxQuery::healthy_modern();
         let warnings = collect_startup_warnings(&apple_terminal_ctx(false), &query, false, true);
         assert!(warnings.is_empty());
-    }
-
-    // -- Multi-warning coalescing ---------------------------------------------
-
-    #[test]
-    fn tmux_clipboard_and_dcs_both_warn() {
-        let ctx = plain_tmux_ctx();
-        let query = FakeTmuxQuery {
-            set_clipboard: Some("off".to_owned()),
-            allow_passthrough: Some("off".to_owned()),
-            ..FakeTmuxQuery::healthy_modern()
-        };
-        let w = collect_startup_warnings(&ctx, &query, false, true);
-        assert_eq!(w.len(), 2);
-        let categories: Vec<_> = w.iter().map(|w| w.category).collect();
-        assert!(categories.contains(&WarningCategory::Clipboard));
-        assert!(categories.contains(&WarningCategory::DcsPassthrough));
     }
 
     #[test]
@@ -1615,8 +1663,6 @@ mod tests {
         assert!(categories.contains(&WarningCategory::Clipboard));
         assert!(categories.contains(&WarningCategory::DcsPassthrough));
     }
-
-    // -- Query unavailable: tmux server unreachable ---------------------------
 
     #[test]
     fn tmux_query_unavailable_produces_no_clipboard_warnings() {
@@ -1637,7 +1683,7 @@ mod tests {
         let query = FakeTmuxQuery::unavailable();
         let w = collect_startup_warnings(&ctx, &query, true, false);
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].category, WarningCategory::ControlMode);
+        assert_eq!(nth(&w, 0).category, WarningCategory::ControlMode);
     }
 
     #[test]
@@ -1650,41 +1696,32 @@ mod tests {
 
     #[test]
     fn clipboard_query_unavailable_all_none_no_warnings() {
-        // All probes return `None` → no warnings from clipboard diagnostics.
+        // All probes return `None`, so clipboard diagnostics emit no warnings
         let w = diagnose_clipboard_from_values(None, false, None, "~/.tmux.conf");
         assert!(w.is_empty());
     }
 
     #[test]
     fn clipboard_query_unavailable_passthrough_exists_but_value_none() {
-        // `option_exists` returned true but `show_option` returned `None`:
-        // the server knows the option but couldn't read it.  No warning.
+        // `option_exists` returned true but `show_option` returned `None`: the server knows the option but couldn't read it, so no warning
         let w = diagnose_clipboard_from_values(Some("on"), true, None, "~/.tmux.conf");
         assert!(w.is_empty());
     }
-
-    // =====================================================================
-    // Extended diagnostic matrix (final hardening)
-    // =====================================================================
-
-    // -- Non-standard option values trigger warnings --------------------------
 
     #[test]
     fn clipboard_disabled_string_is_flagged() {
         // Some tmux configurations return "disabled" instead of "off".
         let w = diagnose_clipboard_from_values(Some("disabled"), true, Some("on"), "~/.tmux.conf");
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].category, WarningCategory::Clipboard);
+        assert_eq!(nth(&w, 0).category, WarningCategory::Clipboard);
     }
 
     #[test]
     fn passthrough_disabled_string_is_flagged() {
         let w = diagnose_clipboard_from_values(Some("on"), true, Some("disabled"), "~/.tmux.conf");
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].category, WarningCategory::DcsPassthrough);
+        assert_eq!(nth(&w, 0).category, WarningCategory::DcsPassthrough);
     }
-
-    // -- Zellij produces no tmux-specific warnings ----------------------------
 
     #[test]
     fn zellij_fullscreen_active_no_warnings() {
@@ -1700,8 +1737,7 @@ mod tests {
 
     #[test]
     fn zellij_with_bad_tmux_options_still_quiet() {
-        // Even if the fake tmux query reports bad options, Zellij context
-        // should not produce tmux-specific warnings because it is not tmux-backed.
+        // Even if the fake tmux query reports bad options, Zellij context should not produce tmux-specific warnings because it is not tmux-backed
         let ctx = zellij_ctx();
         let query = FakeTmuxQuery {
             set_clipboard: Some("off".to_owned()),
@@ -1714,8 +1750,6 @@ mod tests {
             "Zellij should not inherit tmux option warnings"
         );
     }
-
-    // -- Plain terminal with bad tmux options: no warnings --------------------
 
     #[test]
     fn plain_terminal_with_bad_tmux_options_still_quiet() {
@@ -1732,8 +1766,6 @@ mod tests {
         );
     }
 
-    // -- Plain screen with bad tmux options: no warnings ----------------------
-
     #[test]
     fn plain_screen_with_bad_tmux_options_no_warnings() {
         let ctx = plain_screen_ctx();
@@ -1747,8 +1779,6 @@ mod tests {
             "Plain screen should not produce tmux-specific warnings"
         );
     }
-
-    // -- WezTerm without the Kitty keyboard protocol ---------------------------
 
     fn wezterm_ctx() -> TerminalContext {
         TerminalContext {
@@ -1778,23 +1808,20 @@ mod tests {
 
     #[test]
     fn wezterm_with_kkp_active_no_warning() {
-        // Probe passed and flags were pushed (e.g. enable_kitty_keyboard =
-        // true already set) — Shift+Enter works, stay quiet.
+        // Probe passed and flags were pushed (enable_kitty_keyboard already true): Shift+Enter works, stay quiet
         assert!(wezterm_kitty_keyboard_warning(&wezterm_ctx(), true, None).is_none());
     }
 
     #[test]
     fn non_wezterm_no_kkp_no_warning() {
-        // Other brands without KKP are handled by their own paths (hint
-        // substitution, brand skip lists) — this warning is WezTerm-only.
+        // Other brands without KKP are handled by their own paths (hint substitution, brand skip lists); this warning is WezTerm-only
         let ctx = plain_terminal_ctx();
         assert!(wezterm_kitty_keyboard_warning(&ctx, false, None).is_none());
     }
 
     #[test]
     fn wezterm_inside_tmux_with_skip_reason_no_warning() {
-        // A kitty skip reason (old tmux) means KKP was never probed; the
-        // wezterm.lua change alone wouldn't help, so don't advertise it.
+        // A kitty skip reason (old tmux) means KKP was never probed; the wezterm.lua change alone wouldn't help, so don't advertise it
         let ctx = TerminalContext {
             brand: TerminalName::WezTerm,
             multiplexer: MultiplexerKind::Tmux,
@@ -1806,9 +1833,8 @@ mod tests {
 
     #[test]
     fn wezterm_over_ssh_via_xtversion_warns() {
-        // SSH shape: env brand Unknown (TERM_PROGRAM not forwarded), but
-        // the terminal self-reported as WezTerm via XTVERSION. KKP is
-        // skipped for Unknown brands, so flags were never pushed — warn.
+        // Over SSH the env brand is Unknown (TERM_PROGRAM not forwarded), but the terminal self-reported as WezTerm via XTVERSION
+        // KKP is skipped for Unknown brands, so flags were never pushed; warn
         let ctx = TerminalContext {
             is_ssh: true,
             ..Default::default()
@@ -1817,10 +1843,8 @@ mod tests {
         let w = wezterm_kitty_keyboard_warning(&ctx, false, Some("WezTerm 20240203-110809"))
             .expect("XTVERSION-identified WezTerm over SSH must warn");
         assert_eq!(w.category, WarningCategory::WezTermKittyKeyboardOff);
-        // The pager never negotiates KKP for Unknown brands, so the
-        // wezterm.lua change cannot fix SSH sessions — the SSH variant
-        // must NOT advertise it as the fix, and must lead with the
-        // backslash+Enter workaround instead.
+        // The pager never negotiates KKP for Unknown brands, so the wezterm.lua change cannot fix SSH sessions
+        // The SSH variant must not advertise it as the fix, and must lead with the backslash+Enter workaround instead
         assert!(
             w.fix.is_none(),
             "SSH variant must not advertise a config fix it can't honor"
@@ -1829,22 +1853,21 @@ mod tests {
         assert!(
             w.note
                 .as_deref()
-                .is_some_and(|n| n.starts_with("Type `\\`")),
+                .is_some_and(|n| n.starts_with("For this session, type `\\`")),
             "SSH note must lead with the backslash+Enter workaround"
         );
     }
 
     #[test]
     fn wezterm_over_ssh_with_kkp_active_no_warning() {
-        // Hypothetical future where KKP was negotiated despite the
-        // Unknown brand — flags pushed wins over the XTVERSION report.
+        // Hypothetical future where KKP was negotiated despite the Unknown brand: flags pushed wins over the XTVERSION report
         let ctx = TerminalContext::default();
         assert!(wezterm_kitty_keyboard_warning(&ctx, true, Some("WezTerm 20240203")).is_none());
     }
 
     #[test]
     fn unknown_brand_non_wezterm_xtversion_no_warning() {
-        // Self-report names a different terminal — stay quiet.
+        // Self-report names a different terminal, so stay quiet
         let ctx = TerminalContext::default();
         assert!(wezterm_kitty_keyboard_warning(&ctx, false, Some("kitty 0.35.2")).is_none());
         // tmux answering XTVERSION must not be mistaken for a brand.
@@ -1853,8 +1876,7 @@ mod tests {
 
     #[test]
     fn xtversion_wezterm_under_multiplexer_no_warning() {
-        // Under tmux the XTVERSION reply describes tmux; even if a stale
-        // "WezTerm" payload appeared, the multiplexer gate rejects it.
+        // Under tmux the XTVERSION reply describes tmux; even if a stale "WezTerm" payload appeared, the multiplexer gate rejects it
         let ctx = TerminalContext {
             multiplexer: MultiplexerKind::Tmux,
             ..Default::default()
@@ -1864,12 +1886,9 @@ mod tests {
 
     #[test]
     fn xtversion_wezterm_local_not_ssh_no_warning() {
-        // Local WezTerm with TERM_PROGRAM stripped (brand falls back to
-        // Unknown) can still answer XTVERSION with "WezTerm". The
-        // XTVERSION path is SSH-only, so without is_ssh we must NOT emit
-        // the "over SSH" copy here -- that would be wrong (it's local) and
-        // would drop the actionable wezterm.lua fix. Env-based detection
-        // covers the actionable local case; stay quiet otherwise.
+        // The XTVERSION path is SSH-only, so without is_ssh we must not emit the "over SSH" copy here. That copy would be
+        // wrong (this is local) and would drop the actionable wezterm.lua fix. Env-based detection covers the actionable
+        // local case; stay quiet otherwise.
         let ctx = TerminalContext {
             is_ssh: false,
             ..Default::default()
@@ -1878,51 +1897,48 @@ mod tests {
         assert!(wezterm_kitty_keyboard_warning(&ctx, false, Some("WezTerm 20240203")).is_none());
     }
 
-    // -- assemble_startup_warnings: banner ordering ----------------------------
-
     fn clipboard_banner() -> crate::startup::StartupWarning {
-        crate::startup::StartupWarning {
-            severity: crate::startup::WarningSeverity::Warning,
-            message: "Clipboard may be unreachable.".to_string(),
-            action: None,
-        }
+        crate::startup::ActionableStartupWarning::new(
+            crate::startup::WarningSeverity::Warning,
+            "Clipboard may be unreachable.",
+            [DiagnosticId::new("terminal", "dcs-passthrough")],
+        )
+        .into_warning()
     }
 
     #[test]
     fn wezterm_banner_goes_first() {
-        // The welcome screen renders only the first warning; the WezTerm
-        // banner (broken local input) must displace clipboard advisories.
+        // The welcome screen renders only the first warning; the WezTerm banner (broken local input) must displace clipboard advisories
         let w = wezterm_kitty_keyboard_warning(&wezterm_ctx(), false, None).unwrap();
         let out = assemble_startup_warnings(Some(&w), None, None, vec![clipboard_banner()]);
         assert_eq!(out.len(), 2);
         assert!(
-            out[0].message.contains("WezTerm"),
+            nth(&out, 0).message.contains("WezTerm"),
             "WezTerm banner must be first, got: {}",
-            out[0].message
+            nth(&out, 0).message
         );
-        assert!(out[1].message.contains("Clipboard"));
+        assert!(nth(&out, 1).message.contains("Clipboard"));
     }
 
     #[test]
     fn no_wezterm_warning_leaves_summarized_untouched() {
         let out = assemble_startup_warnings(None, None, None, vec![clipboard_banner()]);
         assert_eq!(out.len(), 1);
-        assert!(out[0].message.contains("Clipboard"));
+        assert!(nth(&out, 0).message.contains("Clipboard"));
     }
 
     #[test]
     fn wayland_banner_surfaces_without_ssh_gate() {
-        // `summarize_warnings` is SSH-gated, so the Wayland warning reaches the
-        // welcome banner through the assemble bypass instead.
+        // `summarize_warnings` is SSH-gated, so the Wayland warning reaches the welcome banner through the assemble bypass instead
         let w = diagnose_wayland_data_control(true, false, true).unwrap();
         let out = assemble_startup_warnings(None, Some(&w), None, vec![clipboard_banner()]);
         assert_eq!(out.len(), 2);
         assert!(
-            out[0].message.contains("focused"),
+            nth(&out, 0).message.contains("focused"),
             "Wayland banner must be first, got: {}",
-            out[0].message
+            nth(&out, 0).message
         );
-        assert!(out[1].message.contains("Clipboard"));
+        assert!(nth(&out, 1).message.contains("Clipboard"));
     }
 
     #[test]
@@ -1931,9 +1947,9 @@ mod tests {
         let way = diagnose_wayland_data_control(true, false, true).unwrap();
         let out = assemble_startup_warnings(Some(&wez), Some(&way), None, vec![clipboard_banner()]);
         assert_eq!(out.len(), 3);
-        assert!(out[0].message.contains("WezTerm"));
-        assert!(out[1].message.contains("focused"));
-        assert!(out[2].message.contains("Clipboard"));
+        assert!(nth(&out, 0).message.contains("WezTerm"));
+        assert!(nth(&out, 1).message.contains("focused"));
+        assert!(nth(&out, 2).message.contains("Clipboard"));
     }
 
     #[test]
@@ -1942,12 +1958,87 @@ mod tests {
 
         let w = sandbox_profile_conflict_warning_from(vec!["dev".to_string()]).unwrap();
         assert_eq!(w.category, WarningCategory::SandboxProfileConflict);
-        assert!(
-            w.message
-                .starts_with("Your project sandbox profile conflicts with user config.")
+        assert_eq!(
+            w.message,
+            "Project and user sandbox settings define these profiles differently: 'dev'"
         );
-        assert!(w.message.contains("Profile: 'dev'"));
-        assert_eq!(w.fix.as_deref(), Some("Using the user profile instead."));
+        assert!(w.fix.is_none());
+        assert!(w.config_path.is_none());
+        assert!(w.note.as_deref().is_some_and(|note| {
+            note.contains("rename or remove")
+                && note.contains(".grok/sandbox.toml")
+                && note.contains(&crate::util::display_user_grok_path(
+                    xai_grok_config::SANDBOX_CONFIG_FILENAME,
+                ))
+                && note.contains("can't redefine")
+        }));
+    }
+
+    #[test]
+    fn actionable_startup_banners_keep_severity_order_and_share_doctor_cta() {
+        let wezterm = wezterm_kitty_keyboard_warning(&wezterm_ctx(), false, None).unwrap();
+        let wayland = diagnose_wayland_data_control(true, false, true).unwrap();
+        let sandbox = sandbox_profile_conflict_warning_from(vec!["dev".to_string()]).unwrap();
+        let out = assemble_startup_warnings(
+            Some(&wezterm),
+            Some(&wayland),
+            Some(&sandbox),
+            vec![clipboard_banner()],
+        );
+
+        assert_eq!(
+            out.iter()
+                .map(|warning| warning.message.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Shift+Enter can't insert newlines in WezTerm.",
+                "Copies need this terminal to stay focused.",
+                "Project sandbox settings conflict with your settings.",
+                "Clipboard may be unreachable.",
+            ]
+        );
+        assert!(
+            out.iter().all(|warning| {
+                warning.action.as_deref() == Some(crate::startup::DOCTOR_ACTION)
+            })
+        );
+
+        let tmux = [
+            TerminalWarning::new(
+                WarningCategory::DcsPassthrough,
+                "DCS passthrough is disabled",
+                Some("set -wg allow-passthrough on"),
+                Some("~/.tmux.conf"),
+            ),
+            TerminalWarning::new(
+                WarningCategory::TmuxExtendedKeysOff,
+                "tmux extended-keys is off",
+                Some("set -g extended-keys on"),
+                Some("~/.tmux.conf"),
+            ),
+        ];
+        let mut actionable =
+            actionable_assembled_warnings(Some(&wezterm), Some(&wayland), Some(&sandbox));
+        actionable.push(actionable_warning_summary(&tmux, true).unwrap());
+        let report_findings = [wezterm, wayland, sandbox]
+            .into_iter()
+            .chain(tmux)
+            .filter_map(view::finding_from_warning)
+            .collect::<Vec<_>>();
+        for warning in actionable {
+            for id in warning.ids() {
+                let finding = report_findings
+                    .iter()
+                    .find(|finding| finding.id == *id)
+                    .unwrap_or_else(|| panic!("{id} missing from live doctor findings"));
+                assert!(
+                    finding.remediation.is_some()
+                        || finding.automatic_remediation.is_some()
+                        || finding.note.is_some(),
+                    "{id} has no useful content"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1956,20 +2047,18 @@ mod tests {
 
         let out = assemble_startup_warnings(None, None, Some(&sandbox), vec![]);
         assert_eq!(out.len(), 1);
-        assert!(out[0].message.contains("sandbox profile"));
+        assert!(nth(&out, 0).message.contains("sandbox settings"));
 
         let wez = wezterm_kitty_keyboard_warning(&wezterm_ctx(), false, None).unwrap();
         let out = assemble_startup_warnings(Some(&wez), None, Some(&sandbox), vec![]);
         assert_eq!(out.len(), 2);
-        assert!(out[0].message.contains("WezTerm"));
-        assert!(out[1].message.contains("sandbox profile"));
+        assert!(nth(&out, 0).message.contains("WezTerm"));
+        assert!(nth(&out, 1).message.contains("sandbox settings"));
     }
-
-    // -- ssh_wrap_hint: `grok wrap ssh` recommendation --------------------------
 
     #[test]
     fn ssh_wrap_hint_fires_over_plain_ssh() {
-        // is_ssh, no sink, not VS Code remote → recommend wrap.
+        // is_ssh, no sink, not VS Code remote: recommend wrap
         let w = ssh_wrap_hint(true, false, false).expect("hint must fire");
         assert_eq!(w.category, WarningCategory::SshWithoutWrap);
         assert_eq!(w.fix.as_deref(), Some("grok wrap ssh <host>"));
@@ -1980,7 +2069,7 @@ mod tests {
         assert!(
             w.note
                 .as_deref()
-                .is_some_and(|n| n.contains("local machine")),
+                .is_some_and(|n| n.contains("local computer")),
             "note must say where to run the command, got: {:?}",
             w.note
         );
@@ -1993,32 +2082,14 @@ mod tests {
 
     #[test]
     fn ssh_wrap_hint_suppressed_when_sink_active() {
-        // An active OSC 52 sink means the session already runs under
-        // `grok wrap` — adoption silences the hint by itself.
+        // An active OSC 52 sink means the session already runs under `grok wrap`; adoption silences the hint by itself
         assert!(ssh_wrap_hint(true, true, false).is_none());
     }
 
     #[test]
     fn ssh_wrap_hint_suppressed_in_vscode_remote() {
-        // VS Code remote's integrated terminal is not a plain ssh terminal
-        // the user could wrap.
+        // VS Code remote's integrated terminal is not a plain ssh terminal the user could wrap
         assert!(ssh_wrap_hint(true, false, true).is_none());
-    }
-
-    // -- Warning ordering: clipboard before DCS --------------------------------
-
-    #[test]
-    fn warning_order_clipboard_then_dcs() {
-        let ctx = plain_tmux_ctx();
-        let query = FakeTmuxQuery {
-            set_clipboard: Some("off".to_owned()),
-            allow_passthrough: Some("off".to_owned()),
-            ..FakeTmuxQuery::healthy_modern()
-        };
-        let w = collect_startup_warnings(&ctx, &query, false, true);
-        assert_eq!(w.len(), 2);
-        assert_eq!(w[0].category, WarningCategory::Clipboard);
-        assert_eq!(w[1].category, WarningCategory::DcsPassthrough);
     }
 
     #[test]
@@ -2030,11 +2101,9 @@ mod tests {
         };
         let w = collect_startup_warnings(&ctx, &query, true, false);
         assert_eq!(w.len(), 2);
-        assert_eq!(w[0].category, WarningCategory::ControlMode);
-        assert_eq!(w[1].category, WarningCategory::Clipboard);
+        assert_eq!(nth(&w, 0).category, WarningCategory::ControlMode);
+        assert_eq!(nth(&w, 1).category, WarningCategory::Clipboard);
     }
-
-    // -- Byobu-tmux DCS passthrough uses Byobu config path --------------------
 
     #[test]
     fn byobu_tmux_dcs_passthrough_uses_byobu_config_path() {
@@ -2045,23 +2114,22 @@ mod tests {
         };
         let w = collect_startup_warnings(&ctx, &query, false, true);
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].category, WarningCategory::DcsPassthrough);
-        assert_eq!(w[0].config_path.as_deref(), Some("~/.byobu/.tmux.conf"));
+        assert_eq!(nth(&w, 0).category, WarningCategory::DcsPassthrough);
+        assert_eq!(
+            nth(&w, 0).config_path.as_deref(),
+            Some("~/.byobu/.tmux.conf")
+        );
     }
-
-    // -- Byobu-screen ignores control mode flag (no tmux to be in control mode)
 
     #[test]
     fn byobu_screen_ignores_control_mode_flag() {
         let ctx = byobu_screen_ctx();
         let query = FakeTmuxQuery::healthy_modern();
-        // Even with control_mode=true, Byobu-screen produces only ByobuScreen warning.
+        // Even with control_mode=true, Byobu-screen produces only the ByobuScreen warning
         let w = collect_startup_warnings(&ctx, &query, true, true);
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].category, WarningCategory::ByobuScreen);
+        assert_eq!(nth(&w, 0).category, WarningCategory::ByobuScreen);
     }
-
-    // -- Byobu-tmux with all issues: complete coalesced set -------------------
 
     #[test]
     fn byobu_tmux_all_issues_fullscreen() {
@@ -2082,8 +2150,6 @@ mod tests {
         }
     }
 
-    // -- tmux extended-keys off warning ---------------------------------------
-
     fn extended_keys_ctx(base: TerminalContext, val: Option<&str>) -> TerminalContext {
         TerminalContext {
             tmux_version: Some("tmux 3.4".to_owned()),
@@ -2094,7 +2160,13 @@ mod tests {
 
     fn collect_extended_keys_warnings(ctx: &TerminalContext) -> Vec<TerminalWarning> {
         let query = FakeTmuxQuery::healthy_modern();
-        collect_startup_warnings(ctx, &query, false, true)
+        let mut snapshot = test_snapshot(ctx, &query, false, true, false, None);
+        snapshot.tmux.extended_keys = ctx
+            .tmux_extended_keys
+            .clone()
+            .map(probes::TmuxProbeResult::Available)
+            .unwrap_or(probes::TmuxProbeResult::Unavailable);
+        super::collect_startup_warnings(&snapshot)
             .into_iter()
             .filter(|w| w.category == WarningCategory::TmuxExtendedKeysOff)
             .collect()
@@ -2112,7 +2184,7 @@ mod tests {
         let extended = warnings.first().expect("warning must fire");
         assert_eq!(
             extended.message,
-            "tmux extended-keys is off -- modifier key combinations may not reach the pager"
+            "`extended-keys` is off in tmux, so some shortcuts may not work"
         );
         assert_eq!(extended.fix.as_deref(), Some("set -g extended-keys on"));
         assert_eq!(extended.config_path.as_deref(), Some("~/.tmux.conf"));
@@ -2129,9 +2201,7 @@ mod tests {
         assert_eq!(extended.config_path.as_deref(), Some("~/.byobu/.tmux.conf"));
         let note = extended.note.as_deref().expect("note must be present");
         assert!(note.contains("~/.byobu/.tmux.conf"));
-        // `~/.byobu/.tmux.conf` does not contain `~/.tmux.conf` as a
-        // contiguous substring, so this catches the hardcoded-path
-        // bug.
+        // `~/.byobu/.tmux.conf` does not contain `~/.tmux.conf` as a contiguous substring, so this catches the hardcoded-path bug
         assert!(!note.contains("~/.tmux.conf"));
     }
 
@@ -2142,18 +2212,16 @@ mod tests {
         assert_no_extended_keys_warning(Some("always"));
     }
 
-    // -- summarize_warnings allow-list -----------------------------------------
-
     #[test]
     fn summarize_warnings_surfaces_extended_keys_off() {
         let ctx = extended_keys_ctx(plain_tmux_ctx(), Some("off"));
         let warnings = collect_extended_keys_warnings(&ctx);
-        let summary = summarize_warnings_inner(&warnings).expect("welcome banner must surface");
+        let summary = summarize_warnings(&warnings, true).expect("welcome banner must surface");
         assert_eq!(summary.severity, crate::startup::WarningSeverity::Warning);
         assert_eq!(summary.message, "Clipboard may be unreachable.");
         assert_eq!(
             summary.action.as_deref(),
-            Some("See /terminal-setup for potential fixes.")
+            Some(crate::startup::DOCTOR_ACTION)
         );
     }
 
@@ -2161,52 +2229,49 @@ mod tests {
     fn summarize_warnings_surfaces_dcs_passthrough_off() {
         let warnings =
             diagnose_clipboard_from_values(Some("on"), true, Some("off"), "~/.tmux.conf");
-        let summary = summarize_warnings_inner(&warnings).expect("welcome banner must surface");
+        let summary = summarize_warnings(&warnings, true).expect("welcome banner must surface");
         assert_eq!(summary.severity, crate::startup::WarningSeverity::Warning);
         assert_eq!(summary.message, "Clipboard may be unreachable.");
         assert_eq!(
             summary.action.as_deref(),
-            Some("See /terminal-setup for potential fixes.")
+            Some(crate::startup::DOCTOR_ACTION)
         );
     }
 
     #[test]
     fn summarize_warnings_suppresses_other_categories() {
-        // Clipboard warnings stay suppressed: the welcome-banner allow-list
-        // is intentionally narrow until each category's false-positive rate
-        // is characterized.
+        // Clipboard warnings stay suppressed
+        // The welcome-banner allow-list is intentionally narrow until each category's false-positive rate is characterized
         let warnings = diagnose_clipboard_from_values(Some("off"), false, None, "~/.tmux.conf");
         assert!(
             !warnings.is_empty(),
             "fixture sanity: clipboard warnings must fire"
         );
-        assert!(summarize_warnings_inner(&warnings).is_none());
+        assert!(summarize_warnings(&warnings, true).is_none());
     }
 
     #[test]
     fn summarize_warnings_picks_allowed_when_mixed_with_others() {
-        // When clipboard (suppressed) AND DCS passthrough (allowed) both
-        // fire, the banner still surfaces.
+        // When clipboard (suppressed) and DCS passthrough (allowed) both fire, the banner still shows
         let warnings =
             diagnose_clipboard_from_values(Some("off"), true, Some("off"), "~/.tmux.conf");
         assert!(
             warnings.len() >= 2,
             "fixture sanity: multiple warnings must fire"
         );
-        let summary = summarize_warnings_inner(&warnings).expect("surfaces allowed warning");
+        let summary = summarize_warnings(&warnings, true).expect("surfaces allowed warning");
         assert_eq!(summary.message, "Clipboard may be unreachable.");
     }
 
     #[test]
     fn summarize_warnings_empty_input_returns_none() {
-        assert!(summarize_warnings_inner(&[]).is_none());
+        assert!(summarize_warnings(&[], true).is_none());
     }
 
     #[test]
     fn summarize_warnings_suppressed_when_not_ssh() {
-        // Even with a valid allow-listed warning, the banner is suppressed
-        // when not running over SSH — locally these misconfigurations don't
-        // actually break clipboard.
+        // Even with a valid allow-listed warning, the banner is suppressed when not running over SSH
+        // Locally these misconfigurations don't actually break clipboard
         let ctx = extended_keys_ctx(plain_tmux_ctx(), Some("off"));
         let warnings = collect_extended_keys_warnings(&ctx);
         assert!(
@@ -2216,12 +2281,8 @@ mod tests {
         assert!(summarize_warnings(&warnings, false).is_none());
     }
 
-    // =====================================================================
-    // collect_notification_warnings
-    // =====================================================================
-
-    use crate::notifications::NotificationCondition;
     use crate::notifications::protocol::NotificationProtocol;
+    use crate::notifications::{NotificationCondition, NotificationMethod};
 
     #[test]
     fn notification_bel_fallback_for_unknown_terminal() {
@@ -2233,13 +2294,192 @@ mod tests {
         let query = FakeTmuxQuery::healthy_modern();
         let w = collect_notification_warnings(
             &ctx,
+            NotificationMethod::Auto,
             NotificationProtocol::Bel,
             NotificationCondition::Always,
             &query,
         );
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].category, WarningCategory::NotificationProtocolFallback);
-        assert!(w[0].message.contains("BEL"));
+        assert_eq!(
+            nth(&w, 0).category,
+            WarningCategory::NotificationProtocolFallback
+        );
+        assert!(nth(&w, 0).message.contains("terminal bell"));
+    }
+
+    #[test]
+    fn notification_runtime_findings_map_to_visible_useful_doctor_entries() {
+        let ctx = TerminalContext {
+            brand: TerminalName::Unknown,
+            ..Default::default()
+        };
+        let query = FakeTmuxQuery::healthy_modern();
+        let snapshot = test_snapshot(&ctx, &query, false, true, false, None);
+        let workspace = tempfile::tempdir().unwrap();
+        let findings = collect_tui_runtime_findings(
+            &snapshot,
+            NotificationMethod::Auto,
+            NotificationProtocol::Bel,
+            NotificationCondition::Unfocused,
+            workspace.path(),
+        );
+
+        assert_eq!(
+            findings
+                .iter()
+                .map(|finding| finding.id)
+                .collect::<Vec<_>>(),
+            [
+                NOTIFICATION_PROTOCOL_FALLBACK_ID,
+                FOCUS_TRACKING_UNAVAILABLE_ID,
+            ]
+        );
+        assert!(
+            nth(&findings, 0)
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("bell"))
+        );
+        assert!(
+            nth(&findings, 1)
+                .remediation
+                .as_ref()
+                .is_some_and(|remediation| {
+                    remediation.fix.contains("condition = \"always\"")
+                        && remediation.config_path.as_deref()
+                            == Some(
+                                crate::util::display_user_grok_path(
+                                    xai_grok_config::USER_CONFIG_FILENAME,
+                                )
+                                .as_str(),
+                            )
+                })
+        );
+    }
+
+    #[test]
+    fn every_production_warning_detector_maps_to_stable_useful_doctor_content() {
+        let config_path = "~/.tmux.conf";
+        let mut terminal = plain_tmux_ctx();
+        terminal.tmux_extended_keys = Some("off".to_owned());
+        let tmux = probes::TmuxProbeFacts {
+            version: probes::TmuxProbeResult::Available("tmux 3.4".to_owned()),
+            extended_keys: probes::TmuxProbeResult::Available("off".to_owned()),
+            set_clipboard: probes::TmuxProbeResult::Available("off".to_owned()),
+            allow_passthrough_support: probes::TmuxProbeResult::Available(()),
+            allow_passthrough: probes::TmuxProbeResult::Available("off".to_owned()),
+            control_mode: probes::TmuxProbeResult::Available(true),
+            client_features: probes::TmuxProbeResult::Unavailable,
+        };
+        let mut warnings = collect_startup_warnings_from(&terminal, &tmux, Some(false));
+        warnings.push(wezterm_kitty_keyboard_warning_from(&wezterm_ctx(), false, None).unwrap());
+        warnings.push(diagnose_wayland_data_control(true, false, false).unwrap());
+        warnings.push(
+            color_support_warning(
+                probes::RuntimeEvidence::Available(ColorLevel::Ansi256),
+                TerminalName::Unknown,
+                TmuxColorPassthrough::Unknown,
+                true,
+                config_path,
+            )
+            .unwrap(),
+        );
+        warnings.extend(collect_notification_warnings_with_method(
+            &test_snapshot(
+                &terminal,
+                &FakeTmuxQuery::healthy_modern(),
+                false,
+                true,
+                false,
+                None,
+            ),
+            NotificationMethod::Auto,
+            NotificationProtocol::Bel,
+            NotificationCondition::Unfocused,
+        ));
+        warnings.push(sandbox_profile_conflict_warning_from(vec!["dev".to_owned()]).unwrap());
+        warnings.push(ssh_wrap_hint(true, false, false).unwrap());
+
+        for warning in warnings {
+            let expected_disposition = view::disposition_for(warning.category);
+            let finding = view::finding_from_warning(warning)
+                .expect("production warning has a canonical finding");
+            assert_eq!(finding.disposition, expected_disposition, "{}", finding.id);
+            assert!(!finding.message.trim().is_empty(), "{}", finding.id);
+            assert!(
+                finding.remediation.is_some()
+                    || finding.automatic_remediation.is_some()
+                    || finding
+                        .note
+                        .as_ref()
+                        .is_some_and(|note| !note.trim().is_empty()),
+                "{} has no useful fix or note",
+                finding.id
+            );
+        }
+    }
+
+    #[test]
+    fn voice_missing_finding_has_stable_id_and_manual_remediation() {
+        let finding = voice_missing_finding(
+            "no microphone recorder found on PATH: install pipewire (pw-record)".to_owned(),
+        );
+        assert_eq!(finding.id, VOICE_NO_INPUT_DEVICE_ID);
+        assert_eq!(finding.disposition, FindingDisposition::Issue);
+        assert!(finding.message.contains("no microphone recorder"));
+        assert!(finding.remediation.is_none());
+        assert!(finding.automatic_remediation.is_none());
+        assert!(finding.note.as_deref().is_some_and(|note| {
+            note.contains("install a supported audio recorder")
+                && note.contains("grok doctor")
+                && note.contains("can't detect denied macOS microphone access")
+        }));
+    }
+
+    #[test]
+    fn notification_explicit_bel_unknown_terminal_is_intentional() {
+        let ctx = TerminalContext {
+            brand: TerminalName::Unknown,
+            ..Default::default()
+        };
+        let query = FakeTmuxQuery::healthy_modern();
+        let warnings = collect_notification_warnings(
+            &ctx,
+            NotificationMethod::Bel,
+            NotificationProtocol::Bel,
+            NotificationCondition::Unfocused,
+            &query,
+        );
+
+        assert!(
+            warnings.iter().all(|warning| {
+                warning.category != WarningCategory::NotificationProtocolFallback
+            })
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| { warning.category == WarningCategory::FocusTrackingUnavailable })
+        );
+    }
+
+    #[test]
+    fn notification_explicit_none_unknown_terminal_is_quiet() {
+        let ctx = TerminalContext {
+            brand: TerminalName::Unknown,
+            ..Default::default()
+        };
+        let query = FakeTmuxQuery::healthy_modern();
+        assert!(
+            collect_notification_warnings(
+                &ctx,
+                NotificationMethod::None,
+                NotificationProtocol::None,
+                NotificationCondition::Unfocused,
+                &query,
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -2251,6 +2491,7 @@ mod tests {
         let query = FakeTmuxQuery::healthy_modern();
         let w = collect_notification_warnings(
             &ctx,
+            NotificationMethod::Auto,
             NotificationProtocol::Bel,
             NotificationCondition::Always,
             &query,
@@ -2264,6 +2505,7 @@ mod tests {
         let query = FakeTmuxQuery::healthy_modern();
         let w = collect_notification_warnings(
             &ctx,
+            NotificationMethod::Osc99,
             NotificationProtocol::Osc99,
             NotificationCondition::Always,
             &query,
@@ -2280,14 +2522,65 @@ mod tests {
         };
         let w = collect_notification_warnings(
             &ctx,
+            NotificationMethod::Osc9,
             NotificationProtocol::Osc9,
             NotificationCondition::Always,
             &query,
         );
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].category, WarningCategory::DcsPassthrough);
-        assert!(w[0].message.contains("notification"));
-        assert_eq!(w[0].fix.as_deref(), Some("set -g allow-passthrough on"));
+        assert_eq!(nth(&w, 0).category, WarningCategory::DcsPassthrough);
+        assert!(nth(&w, 0).message.contains("notification"));
+        assert_eq!(
+            nth(&w, 0).fix.as_deref(),
+            Some("set -wg allow-passthrough on")
+        );
+    }
+
+    #[test]
+    fn runtime_findings_deduplicate_general_and_notification_dcs() {
+        let ctx = plain_tmux_ctx();
+        let query = FakeTmuxQuery {
+            allow_passthrough: Some("off".to_owned()),
+            ..FakeTmuxQuery::healthy_modern()
+        };
+        let snapshot = test_snapshot(&ctx, &query, false, true, false, None);
+        let doctor_snapshot = DiagnosticSnapshot::from_parts(
+            test_snapshot(&ctx, &query, false, true, false, None),
+            probes::ClipboardProbeFacts {
+                route: crate::clipboard::resolve_clipboard_route(&ctx),
+                native_tool: "pbcopy",
+                osc52_sink_active: false,
+            },
+            crate::host::HostOs::Macos,
+            crate::host::DisplayServer::Unknown,
+            false,
+            ColorLevel::TrueColor,
+            snapshot.runtime.into(),
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        let runtime_findings = collect_tui_runtime_findings(
+            &snapshot,
+            NotificationMethod::Osc9,
+            NotificationProtocol::Osc9,
+            NotificationCondition::Always,
+            workspace.path(),
+        );
+        let mut report = view::view(doctor_snapshot);
+        merge_tui_runtime_findings(&mut report, runtime_findings);
+
+        let dcs = report
+            .findings
+            .iter()
+            .filter(|finding| finding.id == DiagnosticId::new("terminal", "dcs-passthrough"))
+            .collect::<Vec<_>>();
+        assert_eq!(dcs.len(), 1);
+        assert!(nth(&dcs, 0).message.contains("notifications are blocked"));
+        assert!(
+            nth(&dcs, 0)
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("notifications are also blocked"))
+        );
     }
 
     #[test]
@@ -2296,6 +2589,7 @@ mod tests {
         let query = FakeTmuxQuery::healthy_modern();
         let w = collect_notification_warnings(
             &ctx,
+            NotificationMethod::Osc9,
             NotificationProtocol::Osc9,
             NotificationCondition::Always,
             &query,
@@ -2312,6 +2606,7 @@ mod tests {
         };
         let w = collect_notification_warnings(
             &ctx,
+            NotificationMethod::Auto,
             NotificationProtocol::Bel,
             NotificationCondition::Always,
             &query,
@@ -2328,6 +2623,7 @@ mod tests {
         let query = FakeTmuxQuery::healthy_modern();
         let w = collect_notification_warnings(
             &ctx,
+            NotificationMethod::Auto,
             NotificationProtocol::Bel,
             NotificationCondition::Unfocused,
             &query,
@@ -2337,8 +2633,14 @@ mod tests {
             .filter(|w| w.category == WarningCategory::FocusTrackingUnavailable)
             .collect();
         assert_eq!(focus_warnings.len(), 1);
-        assert!(focus_warnings[0].message.contains("focus tracking"));
-        assert!(focus_warnings[0].fix.as_deref().unwrap().contains("always"));
+        assert!(nth(&focus_warnings, 0).message.contains("focus changes"));
+        assert!(
+            nth(&focus_warnings, 0)
+                .fix
+                .as_deref()
+                .unwrap()
+                .contains("always")
+        );
     }
 
     #[test]
@@ -2347,6 +2649,7 @@ mod tests {
         let query = FakeTmuxQuery::healthy_modern();
         let w = collect_notification_warnings(
             &ctx,
+            NotificationMethod::Auto,
             NotificationProtocol::Bel,
             NotificationCondition::Unfocused,
             &query,
@@ -2367,6 +2670,7 @@ mod tests {
         let query = FakeTmuxQuery::healthy_modern();
         let w = collect_notification_warnings(
             &ctx,
+            NotificationMethod::Auto,
             NotificationProtocol::Bel,
             NotificationCondition::Always,
             &query,
@@ -2384,6 +2688,7 @@ mod tests {
         let query = FakeTmuxQuery::healthy_modern();
         let w = collect_notification_warnings(
             &ctx,
+            NotificationMethod::Osc777,
             NotificationProtocol::Osc777,
             NotificationCondition::Unfocused,
             &query,
@@ -2411,10 +2716,11 @@ mod tests {
             allow_passthrough: Some("off".to_owned()),
             ..FakeTmuxQuery::healthy_modern()
         };
-        // BEL on unknown + unfocused → fallback + focus tracking warnings
+        // BEL on an unknown terminal with the unfocused condition yields the fallback and focus-tracking warnings
         // (BEL doesn't use passthrough, so no passthrough warning)
         let w = collect_notification_warnings(
             &ctx,
+            NotificationMethod::Auto,
             NotificationProtocol::Bel,
             NotificationCondition::Unfocused,
             &query,
@@ -2433,12 +2739,16 @@ mod tests {
         };
         let w = collect_notification_warnings(
             &ctx,
+            NotificationMethod::Osc9,
             NotificationProtocol::Osc9,
             NotificationCondition::Always,
             &query,
         );
         assert_eq!(w.len(), 1);
-        assert_eq!(w[0].config_path.as_deref(), Some("~/.byobu/.tmux.conf"));
+        assert_eq!(
+            nth(&w, 0).config_path.as_deref(),
+            Some("~/.byobu/.tmux.conf")
+        );
     }
 
     #[test]
@@ -2447,6 +2757,7 @@ mod tests {
         let query = FakeTmuxQuery::unavailable();
         let w = collect_notification_warnings(
             &ctx,
+            NotificationMethod::Osc99,
             NotificationProtocol::Osc99,
             NotificationCondition::Always,
             &query,
@@ -2466,6 +2777,7 @@ mod tests {
         let query = FakeTmuxQuery::healthy_modern();
         let w = collect_notification_warnings(
             &ctx,
+            NotificationMethod::None,
             NotificationProtocol::None,
             NotificationCondition::Unfocused,
             &query,
@@ -2490,14 +2802,13 @@ mod tests {
         assert!(!supports_focus_tracking(TerminalName::Otty));
     }
 
-    // -- Color / theme rows + LimitedColorSupport warnings --------------------
-
     #[test]
     fn color_support_warning_none_on_truecolor() {
         assert!(
             color_support_warning(
-                ColorLevel::TrueColor,
+                probes::RuntimeEvidence::Available(ColorLevel::TrueColor),
                 TerminalName::Ghostty,
+                TmuxColorPassthrough::Unknown,
                 false,
                 "~/.tmux.conf"
             )
@@ -2505,11 +2816,13 @@ mod tests {
         );
     }
 
+    /// `NO_COLOR` outranks a tmux clamp: there is no color to forward.
     #[test]
     fn color_support_warning_no_color() {
         let w = color_support_warning(
-            ColorLevel::None,
+            probes::RuntimeEvidence::Available(ColorLevel::None),
             TerminalName::Ghostty,
+            TmuxColorPassthrough::Reduced,
             false,
             "~/.tmux.conf",
         )
@@ -2522,27 +2835,29 @@ mod tests {
     #[test]
     fn color_support_warning_apple_terminal() {
         let w = color_support_warning(
-            ColorLevel::Ansi256,
+            probes::RuntimeEvidence::Available(ColorLevel::Ansi256),
             TerminalName::AppleTerminal,
+            TmuxColorPassthrough::Unknown,
             false,
             "~/.tmux.conf",
         )
         .expect("warn");
         assert_eq!(w.category, WarningCategory::LimitedColorSupport);
-        assert!(w.message.contains("Terminal.app"));
+        assert!(w.message.contains("Apple Terminal"));
         assert!(w.fix.is_none());
         assert!(
             w.note
                 .as_deref()
-                .is_some_and(|n| n.contains("e.g. Ghostty"))
+                .is_some_and(|n| n.contains("such as Ghostty"))
         );
     }
 
     #[test]
     fn color_support_warning_tmux() {
         let w = color_support_warning(
-            ColorLevel::Ansi256,
+            probes::RuntimeEvidence::Available(ColorLevel::Ansi256),
             TerminalName::Unknown,
+            TmuxColorPassthrough::Unknown,
             true,
             "~/.byobu/.tmux.conf",
         )
@@ -2560,8 +2875,9 @@ mod tests {
     #[test]
     fn color_support_warning_colorterm() {
         let w = color_support_warning(
-            ColorLevel::Basic,
+            probes::RuntimeEvidence::Available(ColorLevel::Basic),
             TerminalName::Unknown,
+            TmuxColorPassthrough::Unknown,
             false,
             "~/.tmux.conf",
         )
@@ -2570,15 +2886,83 @@ mod tests {
         assert!(w.config_path.is_none());
     }
 
+    /// Regression: a tmux client that reduces color used to be invisible to Doctor whenever Grok's own detection reported truecolor.
+    /// A session with washed-out themes was then reported completely healthy.
+    #[test]
+    fn color_support_warning_reports_tmux_clamp_at_truecolor() {
+        let w = color_support_warning(
+            probes::RuntimeEvidence::Available(ColorLevel::TrueColor),
+            TerminalName::Ghostty,
+            TmuxColorPassthrough::Reduced,
+            true,
+            "~/.tmux.conf",
+        )
+        .expect("warn");
+        assert_eq!(w.category, WarningCategory::TmuxColorReduced);
+        assert_eq!(
+            w.fix.as_deref(),
+            Some("set -as terminal-features \",*:RGB\"")
+        );
+        assert_eq!(w.config_path.as_deref(), Some("~/.tmux.conf"));
+        assert!(
+            w.note
+                .as_deref()
+                .is_some_and(|note| note.contains("detach and reattach"))
+        );
+    }
+
+    /// Piped `grok doctor` has no color evidence, but the tmux client is still measurable, and `doctor fix` needs the finding to plan against.
+    #[test]
+    fn color_support_warning_reports_tmux_clamp_without_color_evidence() {
+        let w = color_support_warning(
+            probes::RuntimeEvidence::Unavailable,
+            TerminalName::Unknown,
+            TmuxColorPassthrough::Reduced,
+            true,
+            "~/.tmux.conf",
+        )
+        .expect("warn");
+        assert_eq!(w.category, WarningCategory::TmuxColorReduced);
+    }
+
+    #[test]
+    fn color_support_warning_unknown_color_evidence_is_silent() {
+        assert!(
+            color_support_warning(
+                probes::RuntimeEvidence::Unavailable,
+                TerminalName::Unknown,
+                TmuxColorPassthrough::Unknown,
+                true,
+                "~/.tmux.conf"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn color_support_warning_forwarded_tmux_color_is_silent() {
+        assert!(
+            color_support_warning(
+                probes::RuntimeEvidence::Available(ColorLevel::TrueColor),
+                TerminalName::Ghostty,
+                TmuxColorPassthrough::Forwarded,
+                true,
+                "~/.tmux.conf"
+            )
+            .is_none()
+        );
+    }
+
     #[test]
     fn summarize_warnings_suppresses_limited_color_support() {
         let w = color_support_warning(
-            ColorLevel::Ansi256,
+            probes::RuntimeEvidence::Available(ColorLevel::Ansi256),
             TerminalName::Unknown,
+            TmuxColorPassthrough::Unknown,
             false,
             "~/.tmux.conf",
         )
         .expect("fixture");
-        assert!(summarize_warnings_inner(&[w]).is_none());
+        assert!(summarize_warnings(&[w], true).is_none());
     }
 }

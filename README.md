@@ -10,7 +10,7 @@
   Grok Infinity (<code>ginf</code>)
 </h1>
 
-**Grok Build** is SpaceXAI's terminal-based AI coding agent. It runs as a
+**Grok Infinity** (`ginf`) is a fork of SpaceXAI's Grok Build. It runs as a
 full-screen TUI that understands your codebase, edits files, executes shell
 commands, searches the web, and manages long-running tasks — interactively,
 headlessly for scripting/CI, or embedded in editors via the Agent Client

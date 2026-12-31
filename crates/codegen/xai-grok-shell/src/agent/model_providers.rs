@@ -1,3 +1,5 @@
+use std::num::NonZeroU64;
+
 use indexmap::IndexMap;
 
 use super::config::{ConfigModelOverride, EnvKeys};
@@ -13,9 +15,16 @@ pub struct ModelProviderConfig {
     pub api_key: Option<String>,
     pub api_backend: Option<ApiBackend>,
     pub extra_headers: IndexMap<String, String>,
+    /// Query parameters folded into every request URL; inherited by models.
+    pub query_params: IndexMap<String, String>,
+    /// Header name to environment variable; inherited by models, resolved at client build.
+    pub env_http_headers: IndexMap<String, String>,
     pub auth_provider: Option<String>,
-    pub auth: Option<crate::auth::AuthProviderConfig>,
+    pub auth: Option<xai_grok_config_types::AuthProviderConfig>,
     pub context_window: Option<u64>,
+    pub context_windows: Option<Vec<NonZeroU64>>,
+    /// Request-body cap of this endpoint; inherited by models that set none of their own.
+    pub max_request_bytes: Option<NonZeroU64>,
 }
 
 pub(crate) fn model_provider_auth_name(provider_id: &str) -> String {
@@ -23,7 +32,7 @@ pub(crate) fn model_provider_auth_name(provider_id: &str) -> String {
 }
 
 pub(crate) fn auth_config_issues(
-    config: &crate::auth::AuthProviderConfig,
+    config: &xai_grok_config_types::AuthProviderConfig,
 ) -> Vec<(&'static str, ConfigWarningKind, String)> {
     let mut issues = Vec::new();
     if !config.is_usable() {
@@ -33,7 +42,7 @@ pub(crate) fn auth_config_issues(
             "missing or empty command; models resolve with no credential".to_owned(),
         ));
     }
-    let skew = crate::auth::PROVIDER_TOKEN_EXPIRY_SKEW_SECS;
+    let skew = xai_grok_login::PROVIDER_TOKEN_EXPIRY_SKEW_SECS;
     if config.token_ttl_secs.is_some_and(|ttl| ttl <= skew) {
         issues.push((
             "token_ttl_secs",
@@ -44,9 +53,9 @@ pub(crate) fn auth_config_issues(
         ));
     }
     if let Some(timeout) = config.timeout_secs
-        && !(1..=crate::auth::PROVIDER_TIMEOUT_CEILING_SECS).contains(&timeout)
+        && !(1..=xai_grok_login::PROVIDER_TIMEOUT_CEILING_SECS).contains(&timeout)
     {
-        let ceiling = crate::auth::PROVIDER_TIMEOUT_CEILING_SECS;
+        let ceiling = xai_grok_login::PROVIDER_TIMEOUT_CEILING_SECS;
         issues.push((
             "timeout_secs",
             ConfigWarningKind::InvalidValue,
@@ -175,9 +184,13 @@ impl ConfigModelOverride {
             api_key,
             api_backend,
             extra_headers,
+            query_params,
+            env_http_headers,
             auth_provider,
             auth,
             context_window,
+            context_windows,
+            max_request_bytes,
         } = provider;
 
         let mut merged = self.clone();
@@ -185,9 +198,20 @@ impl ConfigModelOverride {
         merged.base_url = merged.base_url.or_else(|| base_url.clone());
         merged.api_base_url = merged.api_base_url.or_else(|| api_base_url.clone());
         merged.api_backend = merged.api_backend.or_else(|| api_backend.clone());
-        merged.context_window = merged.context_window.or(*context_window);
+        merged.max_request_bytes = merged.max_request_bytes.or(*max_request_bytes);
+        // Inherited wholesale only when the model sets none of its own.
+        if merged.context_window.is_none() && merged.context_windows.is_none() {
+            merged.context_window = *context_window;
+            merged.context_windows = context_windows.clone();
+        }
         if merged.extra_headers.is_empty() {
             merged.extra_headers = extra_headers.clone();
+        }
+        if merged.query_params.is_empty() {
+            merged.query_params = query_params.clone();
+        }
+        if merged.env_http_headers.is_empty() {
+            merged.env_http_headers = env_http_headers.clone();
         }
         let model_sets_own_api_key = self
             .api_key
@@ -215,7 +239,11 @@ impl ConfigModelOverride {
 
 #[cfg(test)]
 mod tests {
-    use crate::agent::config::{Config, resolve_credentials, resolve_model_list};
+    use std::num::NonZeroU64;
+
+    use crate::agent::config::{
+        Config, resolve_credentials, resolve_model_list, sampling_config_for_model,
+    };
     #[test]
     fn model_inherits_provider_connection_defaults() {
         let raw_config: toml::Value = toml::from_str(
@@ -262,6 +290,7 @@ mod tests {
             [model_providers.gateway]
             base_url = "https://gateway.example/v1"
             context_window = 100000
+            context_windows = [100000, 400000]
 
             [model.override-url]
             model = "m"
@@ -277,6 +306,54 @@ mod tests {
         let model = resolved.get("override-url").expect("model should exist");
         assert_eq!(model.info.base_url, "https://model-specific.example/v1");
         assert_eq!(model.info.context_window.get(), 200000);
+        assert!(model.info.context_windows.is_empty());
+    }
+
+    #[test]
+    fn model_inherits_provider_max_request_bytes() {
+        let raw_config: toml::Value = toml::from_str(
+            r#"
+            [model_providers.messages-gateway]
+            base_url = "https://gateway.example/v1"
+            api_backend = "messages"
+            max_request_bytes = 20000000
+
+            [model.inherits]
+            model = "claude-sonnet"
+            model_provider = "messages-gateway"
+
+            [model.overrides]
+            model = "claude-opus"
+            model_provider = "messages-gateway"
+            max_request_bytes = 10000000
+            "#,
+        )
+        .unwrap();
+
+        let cfg = Config::new_from_toml_cfg(&raw_config).expect("config should parse");
+        let resolved = resolve_model_list(&cfg, None);
+        let max_request_bytes = |key: &str| {
+            let model = resolved.get(key).expect("model should exist");
+            sampling_config_for_model(
+                model,
+                resolve_credentials(model, None),
+                None,
+                None,
+                None,
+                None,
+            )
+            .max_request_bytes
+        };
+        assert_eq!(
+            NonZeroU64::new(20_000_000),
+            max_request_bytes("inherits"),
+            "the provider cap reaches a model that sets none and beats the messages default"
+        );
+        assert_eq!(
+            NonZeroU64::new(10_000_000),
+            max_request_bytes("overrides"),
+            "the model's own cap overrides the provider's"
+        );
     }
 
     #[test]
@@ -907,11 +984,93 @@ mod tests {
         .unwrap();
         let cfg = Config::new_from_toml_cfg(&raw_config).expect("config should parse");
         let resolved = resolve_model_list(&cfg, None);
-        let provider = resolved["m"]
+        let Some(model) = resolved.get("m") else {
+            panic!("expected model m: {resolved:?}");
+        };
+        let provider = model
             .auth_provider
             .as_ref()
             .expect("blank api_key must not fail-close a working gateway");
         assert_eq!(provider.name.as_str(), "model_provider:gateway");
         assert!(!provider.is_fail_closed());
+    }
+
+    #[test]
+    fn model_inherits_provider_query_params_and_env_http_headers() {
+        let toml_cfg: toml::Value = toml::from_str(
+            r#"
+            [model_providers.gateway]
+            base_url = "https://gateway.example/v1"
+            api_key = "sk-provider"
+
+            [model_providers.gateway.query_params]
+            api-version = "2026-07-22"
+
+            [model_providers.gateway.env_http_headers]
+            X-Tenant-Token = "GATEWAY_TENANT_TOKEN"
+
+            [model.via-gateway]
+            model = "m"
+            model_provider = "gateway"
+            "#,
+        )
+        .unwrap();
+
+        let cfg = Config::new_from_toml_cfg(&toml_cfg).expect("config should parse");
+        let resolved = resolve_model_list(&cfg, None);
+        let model = resolved.get("via-gateway").expect("model should exist");
+        assert_eq!(
+            model
+                .info
+                .query_params
+                .get("api-version")
+                .map(String::as_str),
+            Some("2026-07-22"),
+            "the model inherits the provider's query params"
+        );
+        assert_eq!(
+            model
+                .info
+                .env_http_headers
+                .get("X-Tenant-Token")
+                .map(String::as_str),
+            Some("GATEWAY_TENANT_TOKEN"),
+            "the model inherits the provider's env_http_headers mapping (unresolved names)"
+        );
+    }
+
+    #[test]
+    fn model_query_params_shadow_provider_query_params() {
+        let toml_cfg: toml::Value = toml::from_str(
+            r#"
+            [model_providers.gateway]
+            base_url = "https://gateway.example/v1"
+            api_key = "sk-provider"
+
+            [model_providers.gateway.query_params]
+            api-version = "provider"
+
+            [model.via-gateway]
+            model = "m"
+            model_provider = "gateway"
+
+            [model.via-gateway.query_params]
+            api-version = "model"
+            "#,
+        )
+        .unwrap();
+
+        let cfg = Config::new_from_toml_cfg(&toml_cfg).expect("config should parse");
+        let resolved = resolve_model_list(&cfg, None);
+        let model = resolved.get("via-gateway").expect("model should exist");
+        assert_eq!(
+            model
+                .info
+                .query_params
+                .get("api-version")
+                .map(String::as_str),
+            Some("model"),
+            "a model that sets its own query params inherits none of the provider's"
+        );
     }
 }
